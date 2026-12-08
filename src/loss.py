@@ -86,8 +86,9 @@ class SixStemLoss(nn.Module):
         target: torch.Tensor,
         n_fft: int,
         weights_flat: torch.Tensor,
+        active_flat: torch.Tensor,
     ) -> torch.Tensor:
-        """Single-resolution STFT loss (compressed mag + complex L1 + spectral convergence)."""
+        """Single-resolution STFT loss (compressed mag + complex L1 + active-only SC)."""
         hop = n_fft // 4
         win: torch.Tensor = getattr(self, f"win_{n_fft}").float()
         p_spec = torch.stft(pred, n_fft, hop, n_fft, win, center=True, normalized=True, return_complex=True)
@@ -107,10 +108,17 @@ class SixStemLoss(nn.Module):
         mag_l1 = (w * (p_mag - t_mag).abs()).mean()
         comp_l1 = (w.unsqueeze(-1) * (torch.view_as_real(p_comp) - torch.view_as_real(t_comp)).abs()).mean()
 
-        # Stabilized per-item spectral convergence (safe on silent stems via +1e-2 floor)
+        # Spectral convergence on active stems only (silent stems are penalized by mag/comp L1 & SDR silence term)
         diff_norm = (t_abs - p_abs).pow(2).sum(dim=(1, 2)).add(self.eps).sqrt()
         targ_norm = t_abs.pow(2).sum(dim=(1, 2)).add(self.eps).sqrt()
-        sc = (weights_flat * (diff_norm / (targ_norm + 1e-2))).mean()
+        active_mask = active_flat.float()
+        sc_per_item = torch.where(
+            active_flat,
+            diff_norm / (targ_norm + self.eps),
+            torch.zeros_like(diff_norm),
+        )
+        active_weight_sum = (weights_flat * active_mask).sum().clamp(min=self.eps)
+        sc = (weights_flat * sc_per_item).sum() / active_weight_sum
 
         return mag_l1 + comp_l1 + self.sc_weight * sc
 
@@ -128,15 +136,21 @@ class SixStemLoss(nn.Module):
 
             sdr_loss = self._sdr_loss(pred, target)
 
-            # Expand stem weights to flattened [B * K * C]
+            # Expand stem weights and active-stem mask to flattened [B * K * C]
             w_norm = self.stem_weights / self.stem_weights.mean()
             weights_flat = w_norm.view(1, k_stems, 1).expand(bsz, k_stems, ch).reshape(-1)
+            active_flat = (
+                target.pow(2).mean(dim=(2, 3), keepdim=False).gt(self.silence_threshold)
+                .unsqueeze(-1)
+                .expand(bsz, k_stems, ch)
+                .reshape(-1)
+            )
             p_flat = pred.reshape(bsz * k_stems * ch, length)
             t_flat = target.reshape(bsz * k_stems * ch, length)
 
             mstft_loss = pred.new_tensor(0.0)
             for n_fft in self.fft_sizes:
-                mstft_loss = mstft_loss + self._mstft_single(p_flat, t_flat, n_fft, weights_flat)
+                mstft_loss = mstft_loss + self._mstft_single(p_flat, t_flat, n_fft, weights_flat, active_flat)
             mstft_loss = mstft_loss / len(self.fft_sizes)
 
             mix_pred = pred.sum(dim=1)
