@@ -96,6 +96,44 @@ def separate_full_track(
     return acc / weight_acc.clamp(min=1e-6)
 
 
+POSTPROC_MODES = ("direct", "residual_other", "equal_proj")
+
+
+def apply_postproc_modes(
+    pred_stems: torch.Tensor,
+    mixture: torch.Tensor,
+) -> Dict[str, torch.Tensor]:
+    """Build direct, residual-other, and equal-split projection outputs `[6, 2, L]`."""
+    res_other = (mixture - pred_stems[:5].sum(dim=0)).unsqueeze(0)
+    residual_out = torch.cat([pred_stems[:5], res_other], dim=0)
+
+    residual_all = (mixture - pred_stems.sum(dim=0)) / float(pred_stems.shape[0])
+    equal_proj_out = pred_stems + residual_all.unsqueeze(0)
+
+    return {
+        "direct": pred_stems,
+        "residual_other": residual_out,
+        "equal_proj": equal_proj_out,
+    }
+
+
+def _summarize_scores(scores: Dict[str, List[float]]) -> Dict[str, object]:
+    mean_d: Dict[str, Optional[float]] = {}
+    med_d: Dict[str, Optional[float]] = {}
+    for stem in STEM_NAMES:
+        vals = scores[stem]
+        mean_d[stem] = round(sum(vals) / len(vals), 3) if vals else None
+        med_d[stem] = round(statistics.median(vals), 3) if vals else None
+    valid_m = [v for v in mean_d.values() if v is not None]
+    valid_med = [v for v in med_d.values() if v is not None]
+    return {
+        "mean_sdr_db": mean_d,
+        "median_sdr_db": med_d,
+        "overall_mean_sdr_db": round(sum(valid_m) / len(valid_m), 3) if valid_m else None,
+        "overall_median_sdr_db": round(sum(valid_med) / len(valid_med), 3) if valid_med else None,
+    }
+
+
 def main() -> None:
     args = parse_args()
     if not (0.0 <= args.overlap < 0.95):
@@ -140,7 +178,9 @@ def main() -> None:
         raise SystemExit(f"No tracks found for split={args.split!r}")
 
     chunk_samples = int(round(args.chunk_seconds * sr))
-    per_stem_scores: Dict[str, List[float]] = {name: [] for name in STEM_NAMES}
+    scores_by_mode: Dict[str, Dict[str, List[float]]] = {
+        mode: {name: [] for name in STEM_NAMES} for mode in POSTPROC_MODES
+    }
     track_reports: List[Dict] = []
 
     save_dir = Path(args.save_audio_dir) if args.save_audio_dir else None
@@ -175,20 +215,36 @@ def main() -> None:
             amp_dtype=amp_dtype,
         )
 
-        sdrs = mdx2021_sdr(pred_stems, target_stems, eps=MDX2021_EPS)  # [6]
         ref_ms = target_stems.pow(2).mean(dim=(-2, -1))
         active_meta = meta.get("active_stems", {})
-        track_sdrs: Dict[str, Optional[float]] = {}
-        for k, stem in enumerate(STEM_NAMES):
-            if (not active_meta.get(stem, True)) or float(ref_ms[k].item()) <= ACTIVE_MS_THRESHOLD:
-                track_sdrs[stem] = None
-            else:
-                val = float(sdrs[k].item())
-                track_sdrs[stem] = round(val, 3)
-                per_stem_scores[stem].append(val)
+        mode_outputs = apply_postproc_modes(pred_stems, mixture)
+        per_mode_track_sdrs: Dict[str, Dict[str, Optional[float]]] = {}
 
-        track_reports.append({"track_id": tid, "sdrs_db": track_sdrs})
-        print(f"  [{idx:02d}/{len(tracks):02d}] {tid} -> {track_sdrs}")
+        for mode, out_stems in mode_outputs.items():
+            sdrs = mdx2021_sdr(out_stems, target_stems, eps=MDX2021_EPS)  # [6]
+            t_sdrs: Dict[str, Optional[float]] = {}
+            for k, stem in enumerate(STEM_NAMES):
+                if (not active_meta.get(stem, True)) or float(ref_ms[k].item()) <= ACTIVE_MS_THRESHOLD:
+                    t_sdrs[stem] = None
+                else:
+                    val = float(sdrs[k].item())
+                    t_sdrs[stem] = round(val, 3)
+                    scores_by_mode[mode][stem].append(val)
+            per_mode_track_sdrs[mode] = t_sdrs
+
+        track_reports.append(
+            {
+                "track_id": tid,
+                "artist": meta.get("artist"),
+                "sdrs_db": per_mode_track_sdrs["direct"],
+                "modes": per_mode_track_sdrs,
+            }
+        )
+        print(
+            f"  [{idx:02d}/{len(tracks):02d}] {tid} | direct={per_mode_track_sdrs['direct']} "
+            f"| res_other={per_mode_track_sdrs['residual_other']['other']} "
+            f"| eq_other={per_mode_track_sdrs['equal_proj']['other']}"
+        )
 
         if save_dir is not None:
             out_track_dir = save_dir / tid
@@ -196,21 +252,13 @@ def main() -> None:
             for k, stem in enumerate(STEM_NAMES):
                 sf.write(str(out_track_dir / f"{stem}.wav"), pred_stems[k].numpy().T, sr, subtype="PCM_16")
 
-    summary_mean: Dict[str, Optional[float]] = {}
-    summary_median: Dict[str, Optional[float]] = {}
-    for stem in STEM_NAMES:
-        vals = per_stem_scores[stem]
-        summary_mean[stem] = round(sum(vals) / len(vals), 3) if vals else None
-        summary_median[stem] = round(statistics.median(vals), 3) if vals else None
-
-    valid_means = [v for v in summary_mean.values() if v is not None]
-    valid_medians = [v for v in summary_median.values() if v is not None]
-    overall_mean = round(sum(valid_means) / len(valid_means), 3) if valid_means else None
-    overall_median = round(sum(valid_medians) / len(valid_medians), 3) if valid_medians else None
-
-    print(f"\n=== Full-Track MDX 2021 SDR Summary ({args.split}, {len(tracks)} songs, {time.perf_counter() - t0:.1f}s) ===")
-    print(f"Per-stem Mean SDR (dB)  : {summary_mean} | Avg = {overall_mean} dB")
-    print(f"Per-stem Median SDR (dB): {summary_median} | Avg = {overall_median} dB")
+    summaries = {mode: _summarize_scores(scores_by_mode[mode]) for mode in POSTPROC_MODES}
+    elapsed = time.perf_counter() - t0
+    print(f"\n=== Full-Track MDX 2021 SDR Comparison ({args.split}, {len(tracks)} songs, {elapsed:.1f}s) ===")
+    for mode in POSTPROC_MODES:
+        s = summaries[mode]
+        print(f"[{mode:14s}] Mean   : {s['mean_sdr_db']} | Avg = {s['overall_mean_sdr_db']} dB")
+        print(f"[{mode:14s}] Median : {s['median_sdr_db']} | Avg = {s['overall_median_sdr_db']} dB")
 
     if args.output_json:
         out_path = Path(args.output_json)
@@ -220,10 +268,11 @@ def main() -> None:
             "checkpoint": args.checkpoint,
             "weights": weight_source,
             "num_tracks": len(tracks),
-            "mean_sdr_db": summary_mean,
-            "median_sdr_db": summary_median,
-            "overall_mean_sdr_db": overall_mean,
-            "overall_median_sdr_db": overall_median,
+            "mean_sdr_db": summaries["direct"]["mean_sdr_db"],
+            "median_sdr_db": summaries["direct"]["median_sdr_db"],
+            "overall_mean_sdr_db": summaries["direct"]["overall_mean_sdr_db"],
+            "overall_median_sdr_db": summaries["direct"]["overall_median_sdr_db"],
+            "modes": summaries,
             "tracks": track_reports,
         }
         out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
