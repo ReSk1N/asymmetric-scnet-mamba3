@@ -1,19 +1,13 @@
-"""Colab-ready training script for AsymmetricSCNet6 (6-stem source separation).
+"""Optimized Colab-ready training script for AsymmetricSCNet6 (6-stem separation).
 
-Examples:
-  1. Zero-data synthetic smoke training on Colab:
-     python train.py --synthetic --preset tiny --epochs 2 --batch-size 2 --segment-seconds 2.0
-
-  2. Real training on pre-packed MoisesDB with Google Drive checkpoints:
-     python train.py \
-         --data-dir /content/moisesdb_6stem \
-         --checkpoint-dir /content/drive/MyDrive/scnet_runs/run1 \
-         --preset default \
-         --epochs 100 \
-         --batch-size 4 \
-         --grad-accum 2 \
-         --segment-seconds 4.0 \
-         --resume
+Key features:
+  - Active-segment sampling + guaranteed-active G/P donor remix + cross-track remix
+  - Official Mamba-3 Triton kernel support (with PyTorch fallback)
+  - Exact MDX 2021 SDR loss + official `auraloss==0.4.0` default M-STFT loss
+  - Step-level linear warmup + cosine annealing LR schedule
+  - Exponential Moving Average (EMA) weights (`--ema-decay 0.999`) for validation/eval
+  - AMP (`bfloat16` on L4/A100 + TF32 Tensor Cores, `float16` on T4)
+  - Google Drive checkpointing (`latest.pt`, `best.pt` by MDX-2021 SDR, `best_loss.pt`)
 """
 
 from __future__ import annotations
@@ -21,15 +15,17 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import torch
 from torch.utils.data import DataLoader
 
 from src.constants import SAMPLE_RATE, STEM_NAMES
 from src.dataset import PrepackedSixStemDataset, SyntheticSixStemDataset
+from src.ema import ModelEMA
 from src.layers import HAS_MAMBA3_KERNEL
 from src.loss import SixStemLoss
 from src.metrics import compute_sdr_per_stem
@@ -39,14 +35,17 @@ from src.model import build_model
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train AsymmetricSCNet6 for 6-stem music source separation.")
 
-    # Data
+    # Data & augmentations
     p.add_argument("--data-dir", type=str, default=None, help="Pre-packed 6-stem dataset directory.")
     p.add_argument("--synthetic", action="store_true", help="Use SyntheticSixStemDataset (smoke training).")
-    p.add_argument("--segment-seconds", type=float, default=4.0)
-    p.add_argument("--samples-per-epoch", type=int, default=None)
-    p.add_argument("--val-samples", type=int, default=None)
+    p.add_argument("--segment-seconds", type=float, default=6.0, help="Audio chunk length in seconds.")
+    p.add_argument("--samples-per-epoch", type=int, default=384, help="Training chunks per epoch (default: 2x 192 tracks).")
+    p.add_argument("--val-samples", type=int, default=96, help="Validation chunks (default: 4x 24 val tracks).")
     p.add_argument("--no-donor-aug", action="store_true", help="Disable missing guitar/piano donor remix.")
-    p.add_argument("--num-workers", type=int, default=2)
+    p.add_argument("--donor-prob", type=float, default=0.85, help="Probability of injecting donor G/P when silent.")
+    p.add_argument("--remix-prob", type=float, default=0.25, help="Probability of cross-track stem remixing.")
+    p.add_argument("--no-reject-silent", action="store_true", help="Disable active-segment silence rejection.")
+    p.add_argument("--num-workers", type=int, default=None, help="DataLoader workers (auto-tuned if omitted).")
 
     # Model
     p.add_argument("--preset", type=str, default="default", choices=["default", "small", "tiny"])
@@ -54,16 +53,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--temporal-type", type=str, default="mamba3", choices=["rope_attn", "mamba3", "bilstm"])
     p.add_argument("--num-layers", type=int, default=None)
     p.add_argument("--dropout", type=float, default=0.0)
+    p.add_argument("--grad-checkpoint", action="store_true", help="Force activation checkpointing in BiMamba3Block.")
 
-    # Optimization
-    p.add_argument("--epochs", type=int, default=50)
-    p.add_argument("--batch-size", type=int, default=2)
-    p.add_argument("--grad-accum", type=int, default=1)
+    # Optimization & EMA
+    p.add_argument("--epochs", type=int, default=150)
+    p.add_argument("--batch-size", type=int, default=4)
+    p.add_argument("--grad-accum", type=int, default=2)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--min-lr", type=float, default=1e-5)
-    p.add_argument("--warmup-epochs", type=int, default=3)
+    p.add_argument("--warmup-epochs", type=int, default=5)
     p.add_argument("--weight-decay", type=float, default=1e-2)
     p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--ema-decay", type=float, default=0.999, help="EMA decay (set <= 0 to disable EMA).")
     p.add_argument("--amp", type=str, default="auto", choices=["auto", "bf16", "fp16", "none"])
     p.add_argument("--seed", type=int, default=42)
 
@@ -79,7 +80,7 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def resolve_amp(amp_arg: str, device: torch.device) -> tuple[bool, torch.dtype]:
+def resolve_amp(amp_arg: str, device: torch.device) -> Tuple[bool, torch.dtype]:
     if device.type != "cuda" or amp_arg == "none":
         return False, torch.float32
     if amp_arg == "bf16":
@@ -91,11 +92,18 @@ def resolve_amp(amp_arg: str, device: torch.device) -> tuple[bool, torch.dtype]:
     return True, torch.float16
 
 
-def lr_for_epoch(epoch: int, total_epochs: int, warmup_epochs: int, base_lr: float, min_lr: float) -> float:
-    if warmup_epochs > 0 and epoch < warmup_epochs:
-        return base_lr * float(epoch + 1) / float(warmup_epochs)
-    denom = max(1, total_epochs - warmup_epochs)
-    progress = min(1.0, max(0.0, float(epoch - warmup_epochs) / float(denom)))
+def lr_for_step(
+    global_step: int,
+    total_steps: int,
+    warmup_steps: int,
+    base_lr: float,
+    min_lr: float,
+) -> float:
+    """Step-level linear warmup followed by cosine decay."""
+    if warmup_steps > 0 and global_step < warmup_steps:
+        return base_lr * float(global_step + 1) / float(warmup_steps)
+    denom = max(1, total_steps - warmup_steps)
+    progress = min(1.0, max(0.0, float(global_step - warmup_steps) / float(denom)))
     cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
     return min_lr + (base_lr - min_lr) * cosine
 
@@ -107,6 +115,7 @@ def set_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
 
 def train_one_epoch(
     model: torch.nn.Module,
+    ema: Optional[ModelEMA],
     criterion: SixStemLoss,
     loader: DataLoader,
     optimizer: torch.optim.Optimizer,
@@ -116,33 +125,53 @@ def train_one_epoch(
     amp_dtype: torch.dtype,
     grad_accum: int,
     grad_clip: float,
+    global_step: int,
+    total_opt_steps: int,
+    warmup_steps: int,
+    base_lr: float,
+    min_lr: float,
     log_every: int,
     epoch: int,
-) -> Dict[str, float]:
+) -> Tuple[Dict[str, float], int, float]:
     model.train()
     optimizer.zero_grad(set_to_none=True)
 
     totals = {"loss": 0.0, "sdr_loss": 0.0, "mstft_loss": 0.0, "mix_loss": 0.0}
     n_batches = 0
+    cur_lr = lr_for_step(global_step, total_opt_steps, warmup_steps, base_lr, min_lr)
+    last_grad_norm = 0.0
     t0 = time.perf_counter()
 
     for step, (mixture, targets) in enumerate(loader, start=1):
         mixture = mixture.to(device, non_blocking=True)
         targets = targets.to(device, non_blocking=True)
 
+        # Handle smaller final accumulation window cleanly if loader length isn't divisible by grad_accum
+        rem_in_epoch = len(loader) - ((step - 1) // grad_accum) * grad_accum
+        eff_accum = min(grad_accum, rem_in_epoch)
+
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             pred = model(mixture)
             loss, parts = criterion(pred, targets, return_components=True)
-            scaled_loss = loss / float(grad_accum)
+            scaled_loss = loss / float(eff_accum)
 
         scaler.scale(scaled_loss).backward()
 
         if step % grad_accum == 0 or step == len(loader):
+            cur_lr = lr_for_step(global_step, total_opt_steps, warmup_steps, base_lr, min_lr)
+            set_lr(optimizer, cur_lr)
+
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            last_grad_norm = float(gnorm.detach().item()) if torch.isfinite(gnorm) else float("nan")
+
             scaler.step(optimizer)
             scaler.update()
             optimizer.zero_grad(set_to_none=True)
+
+            if ema is not None:
+                ema.update(model)
+            global_step += 1
 
         for k in totals:
             totals[k] += parts[k]
@@ -153,24 +182,25 @@ def train_one_epoch(
             print(
                 f"  [epoch {epoch:03d} | step {step:04d}/{len(loader):04d}] "
                 f"loss={totals['loss'] / n_batches:.4f} "
-                f"(sdr={totals['sdr_loss'] / n_batches:.4f} dB, "
+                f"(sdr={totals['sdr_loss'] / n_batches:.3f} dB, "
                 f"mstft={totals['mstft_loss'] / n_batches:.4f}) "
-                f"[{dt:.1f}s]"
+                f"lr={cur_lr:.2e} gnorm={last_grad_norm:.2f} [{dt:.1f}s]"
             )
 
-    return {k: v / max(1, n_batches) for k, v in totals.items()}
+    metrics = {k: v / max(1, n_batches) for k, v in totals.items()}
+    return metrics, global_step, cur_lr
 
 
 @torch.no_grad()
 def validate(
-    model: torch.nn.Module,
+    eval_model: torch.nn.Module,
     criterion: SixStemLoss,
     loader: DataLoader,
     device: torch.device,
     use_amp: bool,
     amp_dtype: torch.dtype,
 ) -> Dict[str, object]:
-    model.eval()
+    eval_model.eval()
     total_loss = 0.0
     n_batches = 0
     sdr_accum: Dict[str, List[float]] = {name: [] for name in STEM_NAMES}
@@ -180,7 +210,7 @@ def validate(
         targets = targets.to(device, non_blocking=True)
 
         with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-            pred = model(mixture)
+            pred = eval_model(mixture)
             loss = criterion(pred, targets)
 
         total_loss += float(loss.item())
@@ -212,13 +242,25 @@ def main() -> None:
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
+        if torch.cuda.get_device_capability(0)[0] >= 8:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp, amp_dtype = resolve_amp(args.amp, device)
 
+    num_workers = (
+        args.num_workers
+        if args.num_workers is not None
+        else (0 if args.synthetic else min(4, max(2, (os.cpu_count() or 2) // 2)))
+    )
+
     print(
-        f"Device: {device} | AMP: {amp_dtype if use_amp else 'fp32'} | "
-        f"Mamba-3: {'mamba_ssm Triton' if HAS_MAMBA3_KERNEL else 'PyTorch Ref'}"
+        f"Device: {device}"
+        + (f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else "")
+        + f" | AMP: {amp_dtype if use_amp else 'fp32'} | "
+        f"Mamba-3: {'mamba_ssm Triton' if HAS_MAMBA3_KERNEL else 'PyTorch Ref'} | "
+        f"workers={num_workers}"
     )
 
     if args.synthetic:
@@ -242,6 +284,9 @@ def main() -> None:
             samples_per_epoch=args.samples_per_epoch,
             augment=True,
             augment_missing_gp=(not args.no_donor_aug),
+            donor_prob=args.donor_prob,
+            cross_track_remix_prob=args.remix_prob,
+            reject_silent=(not args.no_reject_silent),
             seed=args.seed,
         )
         val_ds = PrepackedSixStemDataset(
@@ -251,36 +296,51 @@ def main() -> None:
             samples_per_epoch=args.val_samples,
             augment=False,
             augment_missing_gp=False,
+            cross_track_remix_prob=0.0,
+            reject_silent=(not args.no_reject_silent),
             seed=args.seed + 10000,
         )
 
     pin_mem = device.type == "cuda"
+    dl_common = {
+        "num_workers": num_workers,
+        "pin_memory": pin_mem,
+        "persistent_workers": bool(num_workers > 0),
+    }
+    if num_workers > 0:
+        dl_common["prefetch_factor"] = 2
+
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
         shuffle=True,
-        num_workers=args.num_workers,
-        pin_memory=pin_mem,
-        drop_last=False,
+        drop_last=bool(len(train_ds) >= args.batch_size),
+        **dl_common,
     )
     val_loader = DataLoader(
         val_ds,
         batch_size=args.batch_size,
         shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=pin_mem,
         drop_last=False,
+        **dl_common,
     )
 
+    grad_ckpt: Optional[bool] = True if args.grad_checkpoint else None
     model = build_model(
         preset=args.preset,
         spectral_type=args.spectral_type,
         temporal_type=args.temporal_type,
         num_layers=args.num_layers,
         dropout=args.dropout,
+        grad_checkpoint=grad_ckpt,
     ).to(device)
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
-    print(f"Model: AsymmetricSCNet6 ({args.preset}, {args.spectral_type} x {args.temporal_type}) | {n_params:.2f}M params")
+
+    ema = ModelEMA(model, decay=args.ema_decay) if args.ema_decay > 0.0 else None
+    print(
+        f"Model: AsymmetricSCNet6 ({args.preset}, {args.spectral_type} x {args.temporal_type}) | "
+        f"{n_params:.2f}M params | EMA={'on (' + str(args.ema_decay) + ')' if ema else 'off'}"
+    )
 
     criterion = SixStemLoss(
         sdr_weight=args.sdr_weight,
@@ -290,31 +350,53 @@ def main() -> None:
     optimizer = torch.optim.AdamW(model.configure_param_groups(weight_decay=args.weight_decay), lr=args.lr)
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
 
+    steps_per_epoch = max(1, math.ceil(len(train_loader) / float(args.grad_accum)))
+    total_opt_steps = steps_per_epoch * args.epochs
+    warmup_steps = steps_per_epoch * args.warmup_epochs
+
     ckpt_dir = Path(args.checkpoint_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     latest_path = ckpt_dir / "latest.pt"
-    best_path = ckpt_dir / "best.pt"
+    best_sdr_path = ckpt_dir / "best.pt"
+    best_loss_path = ckpt_dir / "best_loss.pt"
     history_path = ckpt_dir / "metrics.jsonl"
 
     start_epoch = 0
+    global_step = 0
     best_val_loss = float("inf")
+    best_val_sdr = float("-inf")
+
     if args.resume and latest_path.is_file():
         ckpt = torch.load(latest_path, map_location=device, weights_only=False)
+        saved_kernel = ckpt.get("has_mamba3_kernel")
+        if saved_kernel is not None and bool(saved_kernel) != HAS_MAMBA3_KERNEL:
+            raise RuntimeError(
+                f"Checkpoint {latest_path} was saved with HAS_MAMBA3_KERNEL={saved_kernel}, "
+                f"but current environment has HAS_MAMBA3_KERNEL={HAS_MAMBA3_KERNEL}. "
+                "Use a fresh --checkpoint-dir when switching between PyTorch fallback and official Mamba-3."
+            )
         model.load_state_dict(ckpt["model"])
+        if ema is not None and ckpt.get("ema") is not None:
+            ema.load_state_dict(ckpt["ema"])
         optimizer.load_state_dict(ckpt["optimizer"])
         if "scaler" in ckpt:
             scaler.load_state_dict(ckpt["scaler"])
         start_epoch = int(ckpt["epoch"]) + 1
+        global_step = int(ckpt.get("global_step", start_epoch * steps_per_epoch))
         best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
-        print(f"Resumed from {latest_path} at epoch {start_epoch} (best_val_loss={best_val_loss:.4f})")
+        best_val_sdr = float(ckpt.get("best_val_sdr", float("-inf")))
+        print(
+            f"Resumed from {latest_path} at epoch {start_epoch} / step {global_step} "
+            f"(best_val_sdr={best_val_sdr:.3f} dB, best_val_loss={best_val_loss:.4f})"
+        )
 
     for epoch in range(start_epoch, args.epochs):
-        lr = lr_for_epoch(epoch, args.epochs, args.warmup_epochs, args.lr, args.min_lr)
-        set_lr(optimizer, lr)
-        print(f"\n=== Epoch {epoch + 1}/{args.epochs} (lr={lr:.2e}) ===")
+        init_lr = lr_for_step(global_step, total_opt_steps, warmup_steps, args.lr, args.min_lr)
+        print(f"\n=== Epoch {epoch + 1}/{args.epochs} (step={global_step}/{total_opt_steps}, lr={init_lr:.2e}) ===")
 
-        train_metrics = train_one_epoch(
+        train_metrics, global_step, last_lr = train_one_epoch(
             model=model,
+            ema=ema,
             criterion=criterion,
             loader=train_loader,
             optimizer=optimizer,
@@ -324,11 +406,18 @@ def main() -> None:
             amp_dtype=amp_dtype,
             grad_accum=args.grad_accum,
             grad_clip=args.grad_clip,
+            global_step=global_step,
+            total_opt_steps=total_opt_steps,
+            warmup_steps=warmup_steps,
+            base_lr=args.lr,
+            min_lr=args.min_lr,
             log_every=args.log_every,
             epoch=epoch + 1,
         )
+
+        eval_target = ema.ema_model if ema is not None else model
         val_metrics = validate(
-            model=model,
+            eval_model=eval_target,
             criterion=criterion,
             loader=val_loader,
             device=device,
@@ -337,14 +426,25 @@ def main() -> None:
         )
 
         val_loss = float(val_metrics["val_loss"])
+        val_sdr = val_metrics["val_mean_sdr"]
+        val_sdr_num = float(val_sdr) if val_sdr is not None else float("-inf")
+        tag = "EMA" if ema is not None else "raw"
         print(
-            f"  [val] loss={val_loss:.4f} | mean_sdr={val_metrics['val_mean_sdr']} dB | "
+            f"  [val/{tag}] loss={val_loss:.4f} | mean_sdr={val_sdr} dB | "
             f"stems={val_metrics['val_stem_sdr']}"
         )
 
+        is_best_sdr = val_sdr_num > best_val_sdr
+        is_best_loss = val_loss < best_val_loss
+        if is_best_sdr:
+            best_val_sdr = val_sdr_num
+        if is_best_loss:
+            best_val_loss = val_loss
+
         record = {
             "epoch": epoch + 1,
-            "lr": lr,
+            "global_step": global_step,
+            "lr": last_lr,
             **{f"train_{k}": v for k, v in train_metrics.items()},
             **val_metrics,
         }
@@ -353,17 +453,22 @@ def main() -> None:
 
         state = {
             "epoch": epoch,
+            "global_step": global_step,
+            "has_mamba3_kernel": HAS_MAMBA3_KERNEL,
             "model": model.state_dict(),
+            "ema": ema.state_dict() if ema is not None else None,
             "optimizer": optimizer.state_dict(),
             "scaler": scaler.state_dict(),
-            "best_val_loss": min(best_val_loss, val_loss),
+            "best_val_loss": best_val_loss,
+            "best_val_sdr": best_val_sdr,
             "args": vars(args),
         }
         torch.save(state, latest_path)
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            torch.save(state, best_path)
-            print(f"  [ckpt] saved new best -> {best_path} (val_loss={best_val_loss:.4f})")
+        if is_best_sdr:
+            torch.save(state, best_sdr_path)
+            print(f"  [ckpt] saved new best SDR -> {best_sdr_path} (val_mean_sdr={best_val_sdr:.3f} dB)")
+        if is_best_loss:
+            torch.save(state, best_loss_path)
 
     print(f"\nTraining complete. Checkpoints saved in {ckpt_dir}")
 

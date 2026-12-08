@@ -47,6 +47,7 @@ class AsymmetricSCNet6(nn.Module):
         headdim: int = 64,
         dropout: float = 0.0,
         normalize_input: bool = True,
+        grad_checkpoint: bool | None = None,
     ) -> None:
         super().__init__()
         if n_fft // 2 != sum(self.BAND_BINS):
@@ -96,6 +97,7 @@ class AsymmetricSCNet6(nn.Module):
                     mamba_expand=mamba_expand,
                     headdim=headdim,
                     dropout=dropout,
+                    grad_checkpoint=grad_checkpoint,
                 )
                 for _ in range(num_layers)
             ]
@@ -222,8 +224,9 @@ class AsymmetricSCNet6(nn.Module):
             if (
                 param.ndim <= 1
                 or name.endswith(".bias")
+                or name.endswith("_bias")
                 or "norm" in name.lower()
-                or any(k in name for k in ("A_log", "dt_bias", ".D"))
+                or any(k in name for k in ("A_log", "dt_bias", "B_bias", "C_bias", ".D"))
                 or getattr(param, "_no_weight_decay", False)
             ):
                 no_decay.append(param)

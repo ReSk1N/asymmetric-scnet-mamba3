@@ -23,6 +23,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.constants import SAMPLE_RATE, STEM_NAMES
+from src.ema import ModelEMA
 from src.layers import HAS_MAMBA3_KERNEL
 from src.loss import SixStemLoss
 from src.metrics import compute_sdr_per_stem
@@ -72,6 +73,7 @@ def main() -> None:
     print(f"Model Preset  : {args.preset} ({args.spectral_type} x {args.temporal_type}) | {n_params:.2f}M params")
 
     criterion = SixStemLoss().to(device)
+    ema = ModelEMA(model, decay=0.999)
     optimizer = torch.optim.AdamW(model.configure_param_groups(weight_decay=1e-2), lr=3e-4)
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
 
@@ -82,25 +84,30 @@ def main() -> None:
     targets[0, 4].zero_()
     mixture = targets.sum(dim=1)
 
+    def _one_step() -> tuple[torch.Tensor, torch.Tensor, dict[str, float], torch.Tensor, float]:
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        optimizer.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            p_out = model(mixture)
+            l_val, l_parts = criterion(p_out, targets, return_components=True)
+        scaler.scale(l_val).backward()
+        scaler.unscale_(optimizer)
+        gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scaler.step(optimizer)
+        scaler.update()
+        ema.update(model)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        return p_out, l_val, l_parts, gnorm, time.perf_counter() - t0
+
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
-        torch.cuda.synchronize()
 
-    t0 = time.perf_counter()
-    optimizer.zero_grad(set_to_none=True)
-    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-        pred = model(mixture)
-        loss, parts = criterion(pred, targets, return_components=True)
-
-    scaler.scale(loss).backward()
-    scaler.unscale_(optimizer)
-    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-    scaler.step(optimizer)
-    scaler.update()
-
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-    elapsed = time.perf_counter() - t0
+    # Step 1 (includes any Triton JIT compile overhead) + Step 2 (steady-state speed)
+    _, _, _, _, warmup_elapsed = _one_step()
+    pred, loss, parts, grad_norm, elapsed = _one_step()
 
     assert pred.shape == targets.shape, f"Unexpected shape {pred.shape}"
     assert torch.isfinite(loss), f"Non-finite loss: {loss}"
@@ -122,7 +129,7 @@ def main() -> None:
         f"(sdr={parts['sdr_loss']:.4f} dB, mstft={parts['mstft_loss']:.4f}, mix={parts['mix_loss']:.4f})"
     )
     print(f"Grad norm     : {float(grad_norm):.4f}")
-    print(f"Step time     : {elapsed:.2f}s")
+    print(f"Step time     : {elapsed:.2f}s (step 1 warmup/JIT: {warmup_elapsed:.2f}s)")
     if device.type == "cuda":
         peak_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
         print(f"Peak VRAM     : {peak_gb:.2f} GB")

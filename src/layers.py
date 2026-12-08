@@ -306,15 +306,23 @@ class BiMamba3Block(nn.Module):
 
     def _run_causal(self, mixer: nn.Module, seq: torch.Tensor) -> torch.Tensor:
         """Right-pad sequence to `chunk_size` multiple, run causal SSM, and slice back."""
+        orig_dtype = seq.dtype
         seq_len = seq.shape[1]
         pad_len = (-seq_len) % self.chunk_size
         if pad_len > 0 and HAS_MAMBA3_KERNEL:
             seq = F.pad(seq, (0, 0, 0, pad_len))
-        if self.grad_checkpoint and self.training and torch.is_grad_enabled():
-            out = checkpoint(mixer, seq, use_reentrant=False)
+
+        # Ensure uniform autocast dtype & contiguity for official Mamba-3 Triton backward tl.dot()
+        if HAS_MAMBA3_KERNEL and seq.is_cuda and torch.is_autocast_enabled():
+            seq_in = seq.to(torch.get_autocast_gpu_dtype()).contiguous()
         else:
-            out = mixer(seq)
-        return out[:, :seq_len, :]
+            seq_in = seq.contiguous()
+
+        if self.grad_checkpoint and self.training and torch.is_grad_enabled():
+            out = checkpoint(mixer, seq_in, use_reentrant=False)
+        else:
+            out = mixer(seq_in)
+        return out[:, :seq_len, :].to(orig_dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x: [N, L, C] -> [N, L, C]."""
@@ -356,12 +364,19 @@ def build_axis_mixer(
     mamba_expand: int = 1,
     headdim: int = 64,
     dropout: float = 0.0,
+    grad_checkpoint: bool | None = None,
 ) -> nn.Module:
     """Factory supporting proposed Asymmetric model and all 2x2 ablation baselines."""
     if mixer_type == "rope_attn":
         return RoPESelfAttentionBlock(dim=dim, num_heads=num_heads, dropout=dropout)
     if mixer_type == "mamba3":
-        return BiMamba3Block(dim=dim, d_state=d_state, expand=mamba_expand, headdim=headdim)
+        return BiMamba3Block(
+            dim=dim,
+            d_state=d_state,
+            expand=mamba_expand,
+            headdim=headdim,
+            grad_checkpoint=grad_checkpoint,
+        )
     if mixer_type == "bilstm":
         return BiLSTMBlock(dim=dim)
     raise ValueError(f"Unsupported axis mixer type: {mixer_type!r}")
@@ -385,13 +400,14 @@ class AsymmetricDualPathBlock(nn.Module):
         mamba_expand: int = 1,
         headdim: int = 64,
         dropout: float = 0.0,
+        grad_checkpoint: bool | None = None,
     ) -> None:
         super().__init__()
         self.spectral_mixer = build_axis_mixer(
-            spectral_type, dim, num_heads, d_state, mamba_expand, headdim, dropout
+            spectral_type, dim, num_heads, d_state, mamba_expand, headdim, dropout, grad_checkpoint
         )
         self.temporal_mixer = build_axis_mixer(
-            temporal_type, dim, num_heads, d_state, mamba_expand, headdim, dropout
+            temporal_type, dim, num_heads, d_state, mamba_expand, headdim, dropout, grad_checkpoint
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

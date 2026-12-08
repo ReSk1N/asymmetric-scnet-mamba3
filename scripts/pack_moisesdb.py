@@ -62,17 +62,48 @@ def _fit_len(audio: np.ndarray, length: int) -> np.ndarray:
     return np.ascontiguousarray(audio[:, :length])
 
 
-def assign_splits(track_ids: List[str], val_ratio: float, test_ratio: float, seed: int) -> Dict[str, str]:
-    """Deterministic split assignment by track ID (prevents any track/donor leakage)."""
+def assign_splits(
+    track_ids: List[str],
+    val_ratio: float,
+    test_ratio: float,
+    seed: int,
+    artist_map: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Deterministic artist-disjoint split assignment (prevents track/artist/donor leakage)."""
     ids = sorted(track_ids)
-    rng = np.random.default_rng(seed)
-    perm = rng.permutation(len(ids))
     n_total = len(ids)
     n_test = max(1, int(round(n_total * test_ratio))) if test_ratio > 0 and n_total >= 3 else 0
     n_val = max(1, int(round(n_total * val_ratio))) if val_ratio > 0 and n_total >= 2 else 0
     n_train = max(1, n_total - n_val - n_test)
 
-    splits: Dict[str, str] = {}
+    rng = np.random.default_rng(seed)
+    if artist_map:
+        groups: Dict[str, List[str]] = defaultdict(list)
+        for tid in ids:
+            artist_key = (artist_map.get(tid) or tid).strip().lower()
+            groups[artist_key].append(tid)
+        group_keys = sorted(groups.keys())
+        perm = rng.permutation(len(group_keys))
+        splits: Dict[str, str] = {}
+        c_test, c_val = 0, 0
+        # Fill test & val artist groups up to target track counts, remainder -> train
+        for idx in perm:
+            g_tracks = groups[group_keys[int(idx)]]
+            if c_test < n_test and (c_test + len(g_tracks) <= n_test + 2):
+                for tid in g_tracks:
+                    splits[tid] = "test"
+                c_test += len(g_tracks)
+            elif c_val < n_val and (c_val + len(g_tracks) <= n_val + 2):
+                for tid in g_tracks:
+                    splits[tid] = "val"
+                c_val += len(g_tracks)
+            else:
+                for tid in g_tracks:
+                    splits[tid] = "train"
+        return splits
+
+    perm = rng.permutation(len(ids))
+    splits = {}
     for rank, idx in enumerate(perm):
         tid = ids[int(idx)]
         if rank < n_train:
@@ -131,9 +162,10 @@ def _write_packed_track(
     return length, active_stems
 
 
-def _discover_zip_tracks(zf: zipfile.ZipFile) -> Dict[str, List[Tuple[str, str]]]:
-    """Map track_id -> list of (zip_member_name, raw_stem_folder_name) from moisesdb.zip."""
+def _discover_zip_tracks(zf: zipfile.ZipFile) -> Tuple[Dict[str, List[Tuple[str, str]]], Dict[str, str]]:
+    """Map track_id -> list of (zip_member_name, raw_stem_folder_name) and artist_map from moisesdb.zip."""
     track_prefixes: Dict[str, str] = {}
+    artist_map: Dict[str, str] = {}
     all_names = zf.namelist()
 
     # Locate tracks via data.json markers (works for moisesdb_v0.1/<id>/data.json or nested layouts)
@@ -145,6 +177,12 @@ def _discover_zip_tracks(zf: zipfile.ZipFile) -> Dict[str, List[Tuple[str, str]]
             if parts:
                 tid = parts[-1]
                 track_prefixes[prefix] = tid
+                try:
+                    info = json.loads(zf.read(name).decode("utf-8"))
+                    if isinstance(info, dict) and info.get("artist"):
+                        artist_map[tid] = str(info["artist"])
+                except Exception:
+                    pass
 
     if not track_prefixes:
         raise RuntimeError(
@@ -174,7 +212,7 @@ def _discover_zip_tracks(zf: zipfile.ZipFile) -> Dict[str, List[Tuple[str, str]]
         elif track_id in track_prefixes.values():
             tracks[track_id].append((name, stem_folder))
 
-    return dict(sorted(tracks.items()))
+    return dict(sorted(tracks.items())), artist_map
 
 
 def _pack_single_zip_track(
@@ -237,13 +275,13 @@ def _pack_from_zip(
     t0 = time.perf_counter()
 
     with zipfile.ZipFile(zip_path, "r") as zf:
-        track_map = _discover_zip_tracks(zf)
+        track_map, artist_map = _discover_zip_tracks(zf)
 
     track_ids = list(track_map.keys())
     if max_tracks is not None:
         track_ids = track_ids[:max_tracks]
 
-    split_map = assign_splits(track_ids, val_ratio, test_ratio, seed)
+    split_map = assign_splits(track_ids, val_ratio, test_ratio, seed, artist_map=artist_map)
     total = len(track_ids)
     n_workers = max(1, int(workers))
     print(
@@ -318,7 +356,8 @@ def _pack_from_dir(
     db = MoisesDB(data_path=moisesdb_path, sample_rate=sample_rate)
     total = len(db) if max_tracks is None else min(len(db), max_tracks)
     track_ids = [str(db[i].id) for i in range(total)]
-    split_map = assign_splits(track_ids, val_ratio, test_ratio, seed)
+    artist_map = {str(db[i].id): str(getattr(db[i], "artist", "") or "") for i in range(total)}
+    split_map = assign_splits(track_ids, val_ratio, test_ratio, seed, artist_map=artist_map)
 
     manifest_tracks: List[Dict] = []
     print(f"Packing {total} MoisesDB tracks from {moisesdb_path} -> {out_dir} ({fmt}/{subtype})")
