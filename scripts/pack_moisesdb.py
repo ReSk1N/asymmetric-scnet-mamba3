@@ -17,8 +17,10 @@ Example (Colab zero-extraction streaming pack):
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import io
 import json
+import os
 import sys
 import tarfile
 import time
@@ -175,6 +177,50 @@ def _discover_zip_tracks(zf: zipfile.ZipFile) -> Dict[str, List[Tuple[str, str]]
     return dict(sorted(tracks.items()))
 
 
+def _pack_single_zip_track(
+    task: Tuple[str, str, List[Tuple[str, str]], str, int, str, str, str],
+) -> Optional[Dict]:
+    """Worker-safe function to pack one track directly from moisesdb.zip."""
+    zip_path_str, tid, members, out_dir_str, sample_rate, fmt, subtype, split = task
+    track_dir = Path(out_dir_str) / tid
+    meta_file = track_dir / ".meta.json"
+
+    if meta_file.is_file() and all((track_dir / f"{s}.{fmt}").is_file() for s in STEM_NAMES):
+        cached = json.loads(meta_file.read_text(encoding="utf-8"))
+        return {"track_id": tid, "split": split, "resumed": True, **cached}
+
+    grouped: Dict[str, List[np.ndarray]] = {name: [] for name in STEM_NAMES}
+    with zipfile.ZipFile(zip_path_str, "r") as zf:
+        for member_name, raw_stem in members:
+            key = str(raw_stem).lower().strip()
+            target_stem = DIRECT_STEM_MAP.get(key, "other")
+            raw_bytes = zf.read(member_name)
+            audio, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=True)
+            arr = _to_stereo(audio)
+            if sr != sample_rate:
+                arr = np.stack(
+                    [
+                        librosa.resample(arr[0], orig_sr=sr, target_sr=sample_rate),
+                        librosa.resample(arr[1], orig_sr=sr, target_sr=sample_rate),
+                    ],
+                    axis=0,
+                ).astype(np.float32)
+            grouped[target_stem].append(arr)
+
+    res = _write_packed_track(track_dir, grouped, sample_rate, fmt, subtype)
+    if res is None:
+        return None
+    length, active_stems = res
+    return {
+        "track_id": tid,
+        "split": split,
+        "num_frames": int(length),
+        "sample_rate": int(sample_rate),
+        "active_stems": active_stems,
+        "resumed": False,
+    }
+
+
 def _pack_from_zip(
     zip_path: Path,
     out_dir: Path,
@@ -185,79 +231,68 @@ def _pack_from_zip(
     test_ratio: float,
     seed: int,
     max_tracks: Optional[int],
+    workers: int,
 ) -> List[Dict]:
     manifest_tracks: List[Dict] = []
     t0 = time.perf_counter()
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         track_map = _discover_zip_tracks(zf)
-        track_ids = list(track_map.keys())
-        if max_tracks is not None:
-            track_ids = track_ids[:max_tracks]
 
-        split_map = assign_splits(track_ids, val_ratio, test_ratio, seed)
-        total = len(track_ids)
-        print(f"Streaming {total} tracks directly from {zip_path} -> {out_dir} ({fmt}/{subtype})")
+    track_ids = list(track_map.keys())
+    if max_tracks is not None:
+        track_ids = track_ids[:max_tracks]
 
-        for idx, tid in enumerate(track_ids, start=1):
-            track_dir = out_dir / tid
-            meta_file = track_dir / ".meta.json"
+    split_map = assign_splits(track_ids, val_ratio, test_ratio, seed)
+    total = len(track_ids)
+    n_workers = max(1, int(workers))
+    print(
+        f"Streaming {total} tracks directly from {zip_path} -> {out_dir} "
+        f"({fmt}/{subtype}, workers={n_workers})"
+    )
 
-            # Resume support if this track was already packed
-            if meta_file.is_file() and all((track_dir / f"{s}.{fmt}").is_file() for s in STEM_NAMES):
-                cached = json.loads(meta_file.read_text(encoding="utf-8"))
-                manifest_tracks.append(
-                    {
-                        "track_id": tid,
-                        "split": split_map[tid],
-                        **cached,
-                    }
-                )
-                if idx % 20 == 0 or idx == total:
-                    print(f"  [{idx}/{total}] resumed cached {tid}")
+    tasks = [
+        (str(zip_path), tid, track_map[tid], str(out_dir), sample_rate, fmt, subtype, split_map[tid])
+        for tid in track_ids
+    ]
+
+    done_count = 0
+    if n_workers == 1:
+        results_iter = (_pack_single_zip_track(t) for t in tasks)
+        for rec in results_iter:
+            done_count += 1
+            if rec is None:
                 continue
-
-            grouped: Dict[str, List[np.ndarray]] = {name: [] for name in STEM_NAMES}
-            for member_name, raw_stem in track_map[tid]:
-                key = str(raw_stem).lower().strip()
-                target_stem = DIRECT_STEM_MAP.get(key, "other")
-                raw_bytes = zf.read(member_name)
-                audio, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=True)
-                arr = _to_stereo(audio)
-                if sr != sample_rate:
-                    arr = np.stack(
-                        [
-                            librosa.resample(arr[0], orig_sr=sr, target_sr=sample_rate),
-                            librosa.resample(arr[1], orig_sr=sr, target_sr=sample_rate),
-                        ],
-                        axis=0,
-                    ).astype(np.float32)
-                grouped[target_stem].append(arr)
-
-            res = _write_packed_track(track_dir, grouped, sample_rate, fmt, subtype)
-            if res is None:
-                print(f"  [skip] {tid}: no readable audio stems")
-                continue
-
-            length, active_stems = res
-            manifest_tracks.append(
-                {
-                    "track_id": tid,
-                    "split": split_map[tid],
-                    "num_frames": int(length),
-                    "sample_rate": int(sample_rate),
-                    "active_stems": active_stems,
-                }
-            )
-            if idx % 10 == 0 or idx == total or idx == 1:
+            resumed = rec.pop("resumed", False)
+            manifest_tracks.append(rec)
+            if done_count % 10 == 0 or done_count == total or done_count == 1:
                 elapsed = time.perf_counter() - t0
-                rate = elapsed / idx
-                eta_min = (total - idx) * rate / 60.0
+                eta_min = (total - done_count) * (elapsed / done_count) / 60.0
+                tag = "resumed" if resumed else "packed"
                 print(
-                    f"  [{idx}/{total}] packed {tid} ({length / sample_rate:.1f}s, "
-                    f"split={split_map[tid]}) | elapsed={elapsed / 60:.1f}m | eta={eta_min:.1f}m"
+                    f"  [{done_count}/{total}] {tag} {rec['track_id']} "
+                    f"({rec['num_frames'] / sample_rate:.1f}s, split={rec['split']}) "
+                    f"| elapsed={elapsed / 60:.1f}m | eta={eta_min:.1f}m"
                 )
+    else:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as ex:
+            for rec in ex.map(_pack_single_zip_track, tasks):
+                done_count += 1
+                if rec is None:
+                    continue
+                resumed = rec.pop("resumed", False)
+                manifest_tracks.append(rec)
+                if done_count % 10 == 0 or done_count == total or done_count == 1:
+                    elapsed = time.perf_counter() - t0
+                    eta_min = (total - done_count) * (elapsed / done_count) / 60.0
+                    tag = "resumed" if resumed else "packed"
+                    print(
+                        f"  [{done_count}/{total}] {tag} {rec['track_id']} "
+                        f"({rec['num_frames'] / sample_rate:.1f}s, split={rec['split']}) "
+                        f"| elapsed={elapsed / 60:.1f}m | eta={eta_min:.1f}m"
+                    )
 
+    manifest_tracks.sort(key=lambda r: r["track_id"])
     return manifest_tracks
 
 
@@ -332,6 +367,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--test-ratio", type=float, default=0.1)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--max-tracks", type=int, default=None, help="Optional cap for quick subset packing.")
+    p.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1), help="Parallel worker processes for --zip-path.")
     p.add_argument("--tar-out", type=str, default=None, help="Optional .tar archive path (e.g. on Google Drive).")
     return p.parse_args()
 
@@ -352,6 +388,7 @@ def main() -> None:
             test_ratio=args.test_ratio,
             seed=args.seed,
             max_tracks=args.max_tracks,
+            workers=args.workers,
         )
     else:
         manifest_tracks = _pack_from_dir(
@@ -364,6 +401,7 @@ def main() -> None:
             test_ratio=args.test_ratio,
             seed=args.seed,
             max_tracks=args.max_tracks,
+            workers=args.workers,
         )
 
     manifest = {
