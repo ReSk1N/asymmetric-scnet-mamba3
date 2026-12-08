@@ -119,7 +119,7 @@ def main() -> None:
     print(f"Output shape  : {tuple(pred.shape)} -> {STEM_NAMES}")
     print(
         f"Loss          : {parts['loss']:.4f} "
-        f"(wave={parts['wave_loss']:.4f}, stft={parts['stft_loss']:.4f}, mix={parts['mix_loss']:.4f})"
+        f"(sdr={parts['sdr_loss']:.4f} dB, mstft={parts['mstft_loss']:.4f}, mix={parts['mix_loss']:.4f})"
     )
     print(f"Grad norm     : {float(grad_norm):.4f}")
     print(f"Step time     : {elapsed:.2f}s")

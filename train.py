@@ -67,6 +67,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--amp", type=str, default="auto", choices=["auto", "bf16", "fp16", "none"])
     p.add_argument("--seed", type=int, default=42)
 
+    # Loss weights
+    p.add_argument("--sdr-weight", type=float, default=0.1, help="Weight on negative SDR loss (dB).")
+    p.add_argument("--mstft-weight", type=float, default=1.0, help="Weight on Multi-Resolution STFT loss.")
+    p.add_argument("--mix-weight", type=float, default=0.1, help="Weight on mixture consistency L1 loss.")
+
     # Checkpointing & logging
     p.add_argument("--checkpoint-dir", type=str, default="checkpoints")
     p.add_argument("--resume", action="store_true", help="Resume from <checkpoint-dir>/latest.pt if present.")
@@ -117,7 +122,7 @@ def train_one_epoch(
     model.train()
     optimizer.zero_grad(set_to_none=True)
 
-    totals = {"loss": 0.0, "wave_loss": 0.0, "stft_loss": 0.0, "mix_loss": 0.0}
+    totals = {"loss": 0.0, "sdr_loss": 0.0, "mstft_loss": 0.0, "mix_loss": 0.0}
     n_batches = 0
     t0 = time.perf_counter()
 
@@ -148,8 +153,8 @@ def train_one_epoch(
             print(
                 f"  [epoch {epoch:03d} | step {step:04d}/{len(loader):04d}] "
                 f"loss={totals['loss'] / n_batches:.4f} "
-                f"(wave={totals['wave_loss'] / n_batches:.4f}, "
-                f"stft={totals['stft_loss'] / n_batches:.4f}) "
+                f"(sdr={totals['sdr_loss'] / n_batches:.4f} dB, "
+                f"mstft={totals['mstft_loss'] / n_batches:.4f}) "
                 f"[{dt:.1f}s]"
             )
 
@@ -277,7 +282,11 @@ def main() -> None:
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     print(f"Model: AsymmetricSCNet6 ({args.preset}, {args.spectral_type} x {args.temporal_type}) | {n_params:.2f}M params")
 
-    criterion = SixStemLoss().to(device)
+    criterion = SixStemLoss(
+        sdr_weight=args.sdr_weight,
+        mstft_weight=args.mstft_weight,
+        mix_consistency_weight=args.mix_weight,
+    ).to(device)
     optimizer = torch.optim.AdamW(model.configure_param_groups(weight_decay=args.weight_decay), lr=args.lr)
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
 
