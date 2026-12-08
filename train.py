@@ -28,7 +28,7 @@ from src.dataset import PrepackedSixStemDataset, SyntheticSixStemDataset
 from src.ema import ModelEMA
 from src.layers import HAS_MAMBA3_KERNEL
 from src.loss import SixStemLoss
-from src.metrics import compute_sdr_per_stem
+from src.metrics import ACTIVE_MS_THRESHOLD, MDX2021_EPS, compute_sdr_per_stem
 from src.model import build_model
 
 
@@ -200,12 +200,22 @@ def validate(
     use_amp: bool,
     amp_dtype: torch.dtype,
 ) -> Dict[str, object]:
+    """Validate loss and song-level MDX 2021 SDR (aggregating chunks per validation track)."""
     eval_model.eval()
     total_loss = 0.0
     n_batches = 0
-    sdr_accum: Dict[str, List[float]] = {name: [] for name in STEM_NAMES}
 
+    ds = loader.dataset
+    n_tracks = len(ds.tracks) if hasattr(ds, "tracks") else len(ds)
+    n_stems = len(STEM_NAMES)
+    song_ref_energy = torch.zeros((n_tracks, n_stems), dtype=torch.float64)
+    song_err_energy = torch.zeros((n_tracks, n_stems), dtype=torch.float64)
+    song_num_elems = torch.zeros((n_tracks,), dtype=torch.float64)
+
+    sample_offset = 0
     for mixture, targets in loader:
+        bsz = mixture.shape[0]
+        elems_per_stem = targets.shape[-2] * targets.shape[-1]
         mixture = mixture.to(device, non_blocking=True)
         targets = targets.to(device, non_blocking=True)
 
@@ -215,15 +225,35 @@ def validate(
 
         total_loss += float(loss.item())
         n_batches += 1
-        batch_sdr = compute_sdr_per_stem(pred, targets)
-        for stem, val in batch_sdr.items():
-            if val is not None:
-                sdr_accum[stem].append(val)
 
-    stem_sdrs: Dict[str, Optional[float]] = {
-        stem: (round(sum(vals) / len(vals), 3) if vals else None)
-        for stem, vals in sdr_accum.items()
-    }
+        p_f = pred.detach().float()
+        t_f = targets.detach().float()
+        ref_e = t_f.pow(2).sum(dim=(-2, -1)).double().cpu()  # [B, K]
+        err_e = (t_f - p_f).pow(2).sum(dim=(-2, -1)).double().cpu()  # [B, K]
+
+        for b in range(bsz):
+            t_idx = (sample_offset + b) % n_tracks
+            song_ref_energy[t_idx] += ref_e[b]
+            song_err_energy[t_idx] += err_e[b]
+            song_num_elems[t_idx] += float(elems_per_stem)
+        sample_offset += bsz
+
+    stem_sdrs: Dict[str, Optional[float]] = {}
+    for k, stem in enumerate(STEM_NAMES):
+        vals: List[float] = []
+        for t_idx in range(n_tracks):
+            if song_num_elems[t_idx] <= 0:
+                continue
+            mean_ms = float(song_ref_energy[t_idx, k] / song_num_elems[t_idx])
+            if mean_ms <= ACTIVE_MS_THRESHOLD:
+                continue
+            sdr_db = 10.0 * math.log10(
+                (float(song_ref_energy[t_idx, k]) + MDX2021_EPS)
+                / (float(song_err_energy[t_idx, k]) + MDX2021_EPS)
+            )
+            vals.append(sdr_db)
+        stem_sdrs[stem] = round(sum(vals) / len(vals), 3) if vals else None
+
     valid_sdrs = [v for v in stem_sdrs.values() if v is not None]
     mean_sdr = round(sum(valid_sdrs) / len(valid_sdrs), 3) if valid_sdrs else None
 

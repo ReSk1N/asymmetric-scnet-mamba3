@@ -3,10 +3,11 @@
 from .constants import AUGMENTABLE_STEMS, SAMPLE_RATE, STEM_NAMES, AxisMixerType
 from .ema import ModelEMA
 from .loss import SixStemLoss
-from .metrics import MDX2021_EPS, compute_sdr_per_stem, mdx2021_sdr
+from .metrics import ACTIVE_MS_THRESHOLD, MDX2021_EPS, compute_sdr_per_stem, mdx2021_sdr
 from .model import AsymmetricSCNet6, build_model
 
 __all__ = [
+    "ACTIVE_MS_THRESHOLD",
     "AUGMENTABLE_STEMS",
     "AxisMixerType",
     "AsymmetricSCNet6",

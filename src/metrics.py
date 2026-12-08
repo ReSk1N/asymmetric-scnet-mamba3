@@ -9,6 +9,9 @@ import torch
 from .constants import STEM_NAMES
 
 MDX2021_EPS: float = 1e-7
+# Duration-invariant mean-square power gate: 1e-6 == (1e-3)^2 == -60 dBFS RMS.
+# Rejects 16-bit PCM quantization dither (-90 dBFS) and inaudible mic hiss (-70 dBFS).
+ACTIVE_MS_THRESHOLD: float = 1e-6
 
 
 def mdx2021_sdr(
@@ -34,33 +37,21 @@ def compute_sdr_per_stem(
     pred_stems: torch.Tensor,
     target_stems: torch.Tensor,
     stem_names: Sequence[str] = STEM_NAMES,
-    silence_energy_threshold: float = 1e-7,
+    active_ms_threshold: float = ACTIVE_MS_THRESHOLD,
     eps: float = MDX2021_EPS,
 ) -> Dict[str, Optional[float]]:
-    """Compute batch-averaged MDX 2021 SDR (dB) per stem, skipping silent targets.
-
-    Args:
-        pred_stems: Predicted waveforms `[B, K, C, L]`.
-        target_stems: Reference waveforms `[B, K, C, L]`.
-        stem_names: Names matching the `K` axis.
-        silence_energy_threshold: Minimum `sum(ref^2)` to include a sample in mean SDR.
-        eps: Numerical stabilizer (`1e-7` per MDX 2021).
-
-    Returns:
-        Mapping from stem name to mean SDR in dB (or `None` if all targets in the
-        batch are silent for that stem).
-    """
+    """Compute batch-averaged MDX 2021 SDR (dB) per stem on audible chunks (`RMS > -60 dBFS`)."""
     pred = pred_stems.detach().float()
     target = target_stems.detach().float()
     if pred.shape != target.shape:
         raise ValueError(f"Shape mismatch: pred {tuple(pred.shape)} vs target {tuple(target.shape)}")
 
     sdr_all = mdx2021_sdr(pred, target, eps=eps)  # [B, K]
-    ref_energy = target.pow(2).sum(dim=(-2, -1))  # [B, K]
+    ref_ms = target.pow(2).mean(dim=(-2, -1))  # [B, K]
 
     results: Dict[str, Optional[float]] = {}
     for k, name in enumerate(stem_names):
-        valid = ref_energy[:, k] > silence_energy_threshold
+        valid = ref_ms[:, k] > active_ms_threshold
         if not bool(valid.any()):
             results[name] = None
             continue

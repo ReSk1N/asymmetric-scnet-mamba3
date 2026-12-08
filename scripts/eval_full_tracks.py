@@ -33,7 +33,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.constants import SAMPLE_RATE, STEM_NAMES
-from src.metrics import MDX2021_EPS, mdx2021_sdr
+from src.metrics import ACTIVE_MS_THRESHOLD, MDX2021_EPS, mdx2021_sdr
 from src.model import build_model
 
 
@@ -176,10 +176,11 @@ def main() -> None:
         )
 
         sdrs = mdx2021_sdr(pred_stems, target_stems, eps=MDX2021_EPS)  # [6]
-        ref_energy = target_stems.pow(2).sum(dim=(-2, -1))
+        ref_ms = target_stems.pow(2).mean(dim=(-2, -1))
+        active_meta = meta.get("active_stems", {})
         track_sdrs: Dict[str, Optional[float]] = {}
         for k, stem in enumerate(STEM_NAMES):
-            if float(ref_energy[k].item()) <= MDX2021_EPS:
+            if (not active_meta.get(stem, True)) or float(ref_ms[k].item()) <= ACTIVE_MS_THRESHOLD:
                 track_sdrs[stem] = None
             else:
                 val = float(sdrs[k].item())
