@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Installers, audio datasets, and checkpoints
+*.exe
+*.zip
+*.tar
+*.tar.gz
+*.wav
+*.flac
+*.mp3
+*.mscz
+*.mid
+*.musicxml
+*.pt
+*.pth
+*.ckpt
+move/
+checkpoints/
+data/
+moisesdb*/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
