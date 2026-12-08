@@ -39,6 +39,7 @@ class SixStemLoss(nn.Module):
         mix_consistency_weight: float = 0.0,
         stem_weights: Tuple[float, ...] = (1.0, 1.0, 1.0, 1.4, 1.4, 1.0),
         silence_energy_threshold: float = 1e-7,
+        silence_ref: float = 1e-3,
         eps: float = MDX2021_EPS,
     ) -> None:
         super().__init__()
@@ -52,6 +53,7 @@ class SixStemLoss(nn.Module):
         self.mstft_weight = float(mstft_weight)
         self.mix_consistency_weight = float(mix_consistency_weight)
         self.silence_energy_threshold = float(silence_energy_threshold)
+        self.silence_ref = float(silence_ref)
         self.eps = float(eps)
 
         # Official auraloss 0.4.0 default MultiResolutionSTFTLoss (Parallel WaveGAN, ICASSP 2020)
@@ -59,11 +61,28 @@ class SixStemLoss(nn.Module):
         self.register_buffer("stem_weights", torch.tensor(stem_weights, dtype=torch.float32), persistent=False)
 
     def _sdr_loss(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        """Weighted negative MDX-2021 SDR in dB across `[B, K, C, L]`."""
-        sdr = mdx2021_sdr(pred, target, eps=self.eps)  # [B, K]
-        neg_sdr = -sdr
+        """Weighted negative MDX-2021 SDR on active stems + bounded silence penalty on silent stems.
+
+        On silent stems (`ref == 0`), evaluating `-log((0 + 1e-7) / (||est||^2 + 1e-7))`
+        has a gradient proportional to `1 / ||est||` that explodes as `est -> 0`,
+        saturating gradient clipping and starving `mstft` and active stems. Instead,
+        inactive slots use `10 * log10(1 + mean(est^2) / silence_ref)` whose gradient
+        vanishes smoothly as `est -> 0`, while active stems keep exact MDX-2021 SDR.
+        """
+        ref_energy = target.pow(2).sum(dim=(-2, -1))  # [B, K]
+        is_active = ref_energy > self.silence_energy_threshold
+
+        # Replace inactive targets with ones before calling mdx2021_sdr so autograd's
+        # unselected branch never produces a 1/||est|| or 0*inf gradient.
+        safe_ref = torch.where(is_active[:, :, None, None], target, torch.ones_like(target))
+        active_neg_sdr = -mdx2021_sdr(pred, safe_ref, eps=self.eps)  # [B, K]
+
+        pred_power = pred.pow(2).mean(dim=(-2, -1))  # [B, K]
+        silent_loss = 10.0 * torch.log10(1.0 + pred_power / self.silence_ref)
+
+        per_stem_loss = torch.where(is_active, active_neg_sdr, silent_loss)  # [B, K]
         w = self.stem_weights.view(1, -1)
-        return (neg_sdr * w).sum(dim=1).mean() / w.sum()
+        return (per_stem_loss * w).sum(dim=1).mean() / w.sum()
 
     def _mstft_loss(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Weighted `auraloss` default M-STFT loss across active stems in `[B, K, C, L]`.
