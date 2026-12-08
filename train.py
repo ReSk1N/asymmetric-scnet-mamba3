@@ -68,9 +68,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
 
     # Loss weights
-    p.add_argument("--sdr-weight", type=float, default=0.1, help="Weight on negative SDR loss (dB).")
-    p.add_argument("--mstft-weight", type=float, default=1.0, help="Weight on Multi-Resolution STFT loss.")
-    p.add_argument("--mix-weight", type=float, default=0.1, help="Weight on mixture consistency L1 loss.")
+    p.add_argument("--sdr-weight", type=float, default=0.1, help="Weight on negative MDX-2021 SDR loss (dB).")
+    p.add_argument("--mstft-weight", type=float, default=1.0, help="Weight on auraloss 0.4.0 default M-STFT loss.")
+    p.add_argument("--mix-weight", type=float, default=0.0, help="Optional weight on mixture consistency L1 loss.")
 
     # Checkpointing & logging
     p.add_argument("--checkpoint-dir", type=str, default="checkpoints")
