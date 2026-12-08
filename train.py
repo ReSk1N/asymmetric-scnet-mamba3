@@ -44,6 +44,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-donor-aug", action="store_true", help="Disable missing guitar/piano donor remix.")
     p.add_argument("--donor-prob", type=float, default=0.85, help="Probability of injecting donor G/P when silent.")
     p.add_argument("--remix-prob", type=float, default=0.25, help="Probability of cross-track stem remixing.")
+    p.add_argument("--pitch-speed-prob", type=float, default=0.0, help="Probability of coupled +-semitones/speed resampling.")
+    p.add_argument("--max-semitones", type=float, default=2.0, help="Max +-semitone shift for pitch/speed resampling.")
     p.add_argument("--no-reject-silent", action="store_true", help="Disable active-segment silence rejection.")
     p.add_argument("--num-workers", type=int, default=None, help="DataLoader workers (auto-tuned if omitted).")
 
@@ -179,11 +181,16 @@ def train_one_epoch(
 
         if step % log_every == 0 or step == len(loader):
             dt = time.perf_counter() - t0
+            mix_str = (
+                f", mix={totals['mix_loss'] / n_batches:.4f}"
+                if criterion.mix_consistency_weight > 0.0
+                else ""
+            )
             print(
                 f"  [epoch {epoch:03d} | step {step:04d}/{len(loader):04d}] "
                 f"loss={totals['loss'] / n_batches:.4f} "
                 f"(sdr={totals['sdr_loss'] / n_batches:.3f} dB, "
-                f"mstft={totals['mstft_loss'] / n_batches:.4f}) "
+                f"mstft={totals['mstft_loss'] / n_batches:.4f}{mix_str}) "
                 f"lr={cur_lr:.2e} gnorm={last_grad_norm:.2f} [{dt:.1f}s]"
             )
 
@@ -282,7 +289,7 @@ def main() -> None:
     num_workers = (
         args.num_workers
         if args.num_workers is not None
-        else (0 if args.synthetic else min(4, max(2, (os.cpu_count() or 2) // 2)))
+        else (0 if args.synthetic else min(6, max(2, (os.cpu_count() or 2) // 2)))
     )
 
     print(
@@ -316,6 +323,8 @@ def main() -> None:
             augment_missing_gp=(not args.no_donor_aug),
             donor_prob=args.donor_prob,
             cross_track_remix_prob=args.remix_prob,
+            pitch_speed_prob=args.pitch_speed_prob,
+            max_semitones=args.max_semitones,
             reject_silent=(not args.no_reject_silent),
             seed=args.seed,
         )
@@ -338,7 +347,7 @@ def main() -> None:
         "persistent_workers": bool(num_workers > 0),
     }
     if num_workers > 0:
-        dl_common["prefetch_factor"] = 2
+        dl_common["prefetch_factor"] = 3
 
     train_loader = DataLoader(
         train_ds,

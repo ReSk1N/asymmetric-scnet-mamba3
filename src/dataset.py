@@ -26,6 +26,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import soundfile as sf
 import torch
+from scipy.signal import resample_poly
 from torch.utils.data import Dataset
 
 from .constants import AUGMENTABLE_STEMS, SAMPLE_RATE, STEM_NAMES
@@ -113,6 +114,8 @@ class PrepackedSixStemDataset(Dataset):
         augment_missing_gp: bool = True,
         donor_prob: float = 0.85,
         cross_track_remix_prob: float = 0.25,
+        pitch_speed_prob: float = 0.0,
+        max_semitones: float = 2.0,
         reject_silent: bool = True,
         min_mix_rms: float = 5e-3,
         min_stem_rms: float = 1.5e-3,
@@ -134,6 +137,8 @@ class PrepackedSixStemDataset(Dataset):
         self.augment_missing_gp = bool(augment_missing_gp and self.is_train)
         self.donor_prob = float(donor_prob)
         self.cross_track_remix_prob = float(cross_track_remix_prob) if self.is_train else 0.0
+        self.pitch_speed_prob = float(pitch_speed_prob) if self.is_train else 0.0
+        self.max_semitones = float(max_semitones)
         self.reject_silent = bool(reject_silent)
         self.min_mix_rms = float(min_mix_rms)
         self.min_stem_rms = float(min_stem_rms)
@@ -183,19 +188,22 @@ class PrepackedSixStemDataset(Dataset):
     def _stem_path(self, track_meta: Dict, stem: str) -> Path:
         return self.data_dir / track_meta["track_id"] / f"{stem}.{self.audio_ext}"
 
-    def _read_track_stems_at(self, meta: Dict, start: int) -> Dict[str, np.ndarray]:
+    def _read_track_stems_at(
+        self, meta: Dict, start: int, num_frames: Optional[int] = None
+    ) -> Dict[str, np.ndarray]:
         """Read all 6 stems at `start`, skipping disk I/O for stems known inactive in manifest."""
+        n_frames = self.segment_samples if num_frames is None else int(num_frames)
         active_flags = meta.get("active_stems", {})
         stems: Dict[str, np.ndarray] = {}
         for stem in STEM_NAMES:
             if not active_flags.get(stem, True):
-                stems[stem] = np.zeros((2, self.segment_samples), dtype=np.float32)
+                stems[stem] = np.zeros((2, n_frames), dtype=np.float32)
                 continue
             p = self._stem_path(meta, stem)
             if p.is_file():
-                stems[stem] = _read_audio_chunk(p, start, self.segment_samples)
+                stems[stem] = _read_audio_chunk(p, start, n_frames)
             else:
-                stems[stem] = np.zeros((2, self.segment_samples), dtype=np.float32)
+                stems[stem] = np.zeros((2, n_frames), dtype=np.float32)
         return stems
 
     def _sample_active_track_chunk(
@@ -203,16 +211,18 @@ class PrepackedSixStemDataset(Dataset):
         track_idx: int,
         rng: np.random.Generator,
         deterministic_idx: int,
+        num_frames: Optional[int] = None,
     ) -> Dict[str, np.ndarray]:
         """Sample an active (non-silent) chunk from `track_idx`."""
+        n_frames = self.segment_samples if num_frames is None else int(num_frames)
         meta = self.tracks[track_idx]
         total_frames = int(meta["num_frames"])
-        max_start = max(0, total_frames - self.segment_samples)
+        max_start = max(0, total_frames - n_frames)
 
         if not self.is_train:
             # Deterministic evenly spaced crops inside [5%, 95%] interior to avoid silent intros/outros
             if max_start == 0:
-                return self._read_track_stems_at(meta, 0)
+                return self._read_track_stems_at(meta, 0, n_frames)
             margin = int(0.05 * max_start)
             usable = max(1, max_start - 2 * margin)
             n_per_track = max(1, math.ceil(self.samples_per_epoch / len(self.tracks)))
@@ -220,7 +230,7 @@ class PrepackedSixStemDataset(Dataset):
             frac = (slot + 0.5) / float(n_per_track)
             base_start = margin + min(usable, int(frac * usable))
 
-            stems = self._read_track_stems_at(meta, base_start)
+            stems = self._read_track_stems_at(meta, base_start, n_frames)
             if not self.reject_silent:
                 return stems
             mix = sum(stems.values())
@@ -232,7 +242,7 @@ class PrepackedSixStemDataset(Dataset):
             for probe in range(1, 5):
                 alt_frac = ((frac + probe * 0.23) % 1.0)
                 alt_start = margin + int(alt_frac * usable)
-                cand = self._read_track_stems_at(meta, alt_start)
+                cand = self._read_track_stems_at(meta, alt_start, n_frames)
                 cand_rms = _rms(sum(cand.values()))
                 if cand_rms > best_rms:
                     best_stems = cand
@@ -248,7 +258,7 @@ class PrepackedSixStemDataset(Dataset):
 
         for _ in range(retries):
             start = int(rng.integers(0, max_start + 1)) if max_start > 0 else 0
-            cand = self._read_track_stems_at(meta, start)
+            cand = self._read_track_stems_at(meta, start, n_frames)
             stem_rms = [_rms(cand[s]) for s in STEM_NAMES]
             active_cnt = sum(1 for r in stem_rms if r >= self.min_stem_rms)
             mix_rms = _rms(sum(cand.values()))
@@ -270,8 +280,10 @@ class PrepackedSixStemDataset(Dataset):
         exclude_track_idx: int,
         ref_mix_rms: float,
         rng: np.random.Generator,
+        num_frames: Optional[int] = None,
     ) -> Optional[np.ndarray]:
         """Find a genuinely active (non-silent, sustained) donor stem chunk and match loudness."""
+        n_frames = self.segment_samples if num_frames is None else int(num_frames)
         pool = [i for i in self._stem_pools[stem] if i != exclude_track_idx]
         if not pool:
             return None
@@ -286,9 +298,9 @@ class PrepackedSixStemDataset(Dataset):
             if not donor_path.is_file():
                 continue
 
-            donor_max = max(0, int(donor_meta["num_frames"]) - self.segment_samples)
+            donor_max = max(0, int(donor_meta["num_frames"]) - n_frames)
             donor_start = int(rng.integers(0, donor_max + 1)) if donor_max > 0 else 0
-            chunk = _read_audio_chunk(donor_path, donor_start, self.segment_samples)
+            chunk = _read_audio_chunk(donor_path, donor_start, n_frames)
             c_rms = _rms(chunk)
             if c_rms > best_rms:
                 best_rms = c_rms
@@ -323,32 +335,56 @@ class PrepackedSixStemDataset(Dataset):
             else np.random.default_rng(self.base_seed + index)
         )
         track_idx = int(rng.integers(0, len(self.tracks))) if self.is_train else (index % len(self.tracks))
-        stems = self._sample_active_track_chunk(track_idx, rng, index)
+
+        # Optional coupled anti-aliased pitch & speed shift (up=100, down in [89..112] for +-2 semitones / +-10-12% speed)
+        up, down = 100, 100
+        if self.pitch_speed_prob > 0.0 and self.max_semitones > 0.0 and rng.random() < self.pitch_speed_prob:
+            semi = float(rng.uniform(-self.max_semitones, self.max_semitones))
+            ratio = 2.0 ** (semi / 12.0)
+            down = max(80, min(125, int(round(100.0 * ratio))))
+        src_frames = int(round(self.segment_samples * down / float(up)))
+
+        stems = self._sample_active_track_chunk(track_idx, rng, index, num_frames=src_frames)
         mix_rms = _rms(sum(stems.values()))
 
-        # 1. Training-only missing guitar / piano active donor injection
+        # 1. Training-only missing guitar / piano active donor injection (disabled when --no-donor-aug)
         if self.augment_missing_gp:
             for stem in AUGMENTABLE_STEMS:
                 if _rms(stems[stem]) >= self.min_stem_rms:
                     continue
                 if rng.random() > self.donor_prob:
                     continue
-                donor_seg = self._sample_active_donor_stem(stem, track_idx, mix_rms, rng)
+                donor_seg = self._sample_active_donor_stem(
+                    stem, track_idx, mix_rms, rng, num_frames=src_frames
+                )
                 if donor_seg is not None:
                     stems[stem] = stems[stem] + donor_seg
 
-        # 2. Optional cross-track stem remixing (replaces 1-2 rhythm/vocal stems to fight overfitting)
+        # 2. Optional cross-track stem remixing (only swaps stems ALREADY active in this chunk)
         if self.cross_track_remix_prob > 0.0 and rng.random() < self.cross_track_remix_prob:
-            remix_candidates = ("drums", "bass", "vocals")
-            n_swap = int(rng.integers(1, 3))
-            chosen = rng.choice(remix_candidates, size=n_swap, replace=False)
-            for stem_obj in chosen:
-                stem = str(stem_obj)
-                donor_seg = self._sample_active_donor_stem(stem, track_idx, mix_rms, rng)
-                if donor_seg is not None:
-                    stems[stem] = donor_seg
+            active_in_chunk = [s for s in STEM_NAMES if _rms(stems[s]) >= self.min_stem_rms]
+            if active_in_chunk:
+                n_swap = min(len(active_in_chunk), int(rng.integers(1, 3)))
+                chosen = rng.choice(active_in_chunk, size=n_swap, replace=False)
+                for stem_obj in chosen:
+                    stem = str(stem_obj)
+                    donor_seg = self._sample_active_donor_stem(
+                        stem, track_idx, mix_rms, rng, num_frames=src_frames
+                    )
+                    if donor_seg is not None:
+                        stems[stem] = donor_seg
 
-        # 3. Training-only waveform augmentations (per-stem gain jitter, sign flip, L/R swap)
+        # 3. Apply coupled anti-aliased polyphase resampling identically to all active stems
+        if down != up:
+            for stem in STEM_NAMES:
+                arr = stems[stem]
+                if float(np.max(np.abs(arr))) > 0.0:
+                    rs = resample_poly(arr, up, down, axis=-1).astype(np.float32, copy=False)
+                    stems[stem] = _pad_or_trim(np.ascontiguousarray(rs), self.segment_samples)
+                else:
+                    stems[stem] = np.zeros((2, self.segment_samples), dtype=np.float32)
+
+        # 4. Training-only waveform augmentations (per-stem gain jitter, sign flip, L/R swap)
         if self.augment:
             swap_lr = bool(rng.random() < 0.5)
             for stem in STEM_NAMES:

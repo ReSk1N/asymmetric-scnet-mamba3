@@ -97,6 +97,23 @@ class SixStemLoss(nn.Module):
             return pred.new_tensor(0.0)
         return total_loss / total_weight
 
+    def _mix_loss(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """Soft mixture reconstruction loss: auraloss M-STFT + 10x waveform L1 on sum(stems)."""
+        mix_pred = pred.sum(dim=1)  # [B, C, L]
+        mix_true = target.sum(dim=1)  # [B, C, L]
+        wave_l1 = F.l1_loss(mix_pred, mix_true)
+
+        mix_ms = mix_true.pow(2).mean(dim=(-2, -1))  # [B]
+        stft_total = pred.new_tensor(0.0)
+        n_active = 0
+        for b in range(mix_pred.shape[0]):
+            if float(mix_ms[b].item()) <= self.active_ms_threshold:
+                continue
+            stft_total = stft_total + self.mstft(mix_pred[b : b + 1], mix_true[b : b + 1])
+            n_active += 1
+        stft_term = stft_total / float(n_active) if n_active > 0 else pred.new_tensor(0.0)
+        return stft_term + 10.0 * wave_l1
+
     def forward(
         self,
         pred_stems: torch.Tensor,
@@ -115,7 +132,7 @@ class SixStemLoss(nn.Module):
             mstft_loss = self._mstft_loss(pred, target, is_active)
 
             if self.mix_consistency_weight > 0.0:
-                mix_loss = F.l1_loss(pred.sum(dim=1), target.sum(dim=1))
+                mix_loss = self._mix_loss(pred, target)
             else:
                 mix_loss = pred.new_tensor(0.0)
 
