@@ -1,14 +1,15 @@
 """One-time MoisesDB -> compact 6-stem FLAC/WAV packer for fast Colab training.
 
-Why pre-pack?
-  Raw MoisesDB stores ~120 GB of uncompressed multitrack WAV sub-stems across
-  240 songs. Summing all sub-stems into the 6 canonical targets once and saving
-  as lossless 16-bit FLAC shrinks storage ~4-6x and enables fast random-seek
-  chunk reads on Colab's local `/content/` SSD.
+Supports two input modes:
+  1. `--zip-path /content/moisesdb.zip` (RECOMMENDED on Colab):
+     Streams tracks directly out of `moisesdb.zip` one song at a time without
+     extracting the ~120 GB uncompressed raw multitracks to disk.
+  2. `--moisesdb-path /content/moisesdb_raw`:
+     Reads an already-extracted MoisesDB directory via `moisesdb.dataset.MoisesDB`.
 
-Example usage on Colab:
+Example (Colab zero-extraction streaming pack):
     python scripts/pack_moisesdb.py \
-        --moisesdb-path /content/moisesdb_raw \
+        --zip-path /content/moisesdb.zip \
         --output-dir /content/moisesdb_6stem \
         --tar-out /content/drive/MyDrive/moisesdb_6stem.tar
 """
@@ -16,12 +17,17 @@ Example usage on Colab:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import sys
 import tarfile
+import time
+import zipfile
+from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
+import librosa
 import numpy as np
 import soundfile as sf
 
@@ -32,6 +38,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.constants import DIRECT_STEM_MAP, SAMPLE_RATE, STEM_NAMES
 
+AUDIO_EXTS = {".wav", ".flac", ".ogg", ".aif", ".aiff"}
+
 
 def _to_stereo(audio: np.ndarray) -> np.ndarray:
     x = np.asarray(audio, dtype=np.float32)
@@ -41,8 +49,8 @@ def _to_stereo(audio: np.ndarray) -> np.ndarray:
         x = x.T
     if x.shape[0] == 1:
         x = np.repeat(x, 2, axis=0)
-    elif x.shape[0] != 2:
-        raise ValueError(f"Expected mono/stereo audio, got shape {x.shape}")
+    elif x.shape[0] > 2:
+        x = x[:2]
     return np.ascontiguousarray(x, dtype=np.float32)
 
 
@@ -74,9 +82,248 @@ def assign_splits(track_ids: List[str], val_ratio: float, test_ratio: float, see
     return splits
 
 
+def _write_packed_track(
+    track_dir: Path,
+    grouped: Dict[str, List[np.ndarray]],
+    sample_rate: int,
+    fmt: str,
+    subtype: str,
+) -> Optional[Tuple[int, Dict[str, bool]]]:
+    """Sum grouped sub-stems into 6 canonical stems and write lossless FLAC/WAV."""
+    all_arrays = [a for g in grouped.values() for a in g]
+    if not all_arrays:
+        return None
+
+    length = max(a.shape[-1] for a in all_arrays)
+    summed: Dict[str, np.ndarray] = {}
+    peak = 1.0
+    for stem in STEM_NAMES:
+        acc = np.zeros((2, length), dtype=np.float32)
+        for arr in grouped[stem]:
+            acc += _fit_len(arr, length)
+        summed[stem] = acc
+        if acc.size:
+            peak = max(peak, float(np.max(np.abs(acc))))
+
+    # Preserve exact stem-sum additivity while preventing PCM_16 clipping
+    scale = 0.99 / peak if peak > 1.0 else 1.0
+    track_dir.mkdir(parents=True, exist_ok=True)
+
+    active_stems: Dict[str, bool] = {}
+    for stem in STEM_NAMES:
+        arr = summed[stem] * scale
+        active_stems[stem] = bool(np.max(np.abs(arr)) > 1e-5)
+        sf.write(
+            str(track_dir / f"{stem}.{fmt}"),
+            arr.T,
+            sample_rate,
+            subtype=subtype,
+        )
+
+    meta = {
+        "num_frames": int(length),
+        "sample_rate": int(sample_rate),
+        "active_stems": active_stems,
+    }
+    (track_dir / ".meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    return length, active_stems
+
+
+def _discover_zip_tracks(zf: zipfile.ZipFile) -> Dict[str, List[Tuple[str, str]]]:
+    """Map track_id -> list of (zip_member_name, raw_stem_folder_name) from moisesdb.zip."""
+    track_prefixes: Dict[str, str] = {}
+    all_names = zf.namelist()
+
+    # Locate tracks via data.json markers (works for moisesdb_v0.1/<id>/data.json or nested layouts)
+    for name in all_names:
+        norm = name.replace("\\", "/")
+        if norm.endswith("/data.json") and "__MACOSX" not in norm:
+            prefix = norm[: -len("data.json")]  # e.g. "moisesdb_v0.1/<uuid>/"
+            parts = [p for p in prefix.split("/") if p]
+            if parts:
+                tid = parts[-1]
+                track_prefixes[prefix] = tid
+
+    if not track_prefixes:
+        raise RuntimeError(
+            "Could not find any '<track_id>/data.json' entries inside zip archive. "
+            f"First 10 entries: {all_names[:10]}"
+        )
+
+    tracks: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    for name in all_names:
+        norm = name.replace("\\", "/")
+        if norm.endswith("/") or "__MACOSX" in norm:
+            continue
+        ext = Path(norm).suffix.lower()
+        if ext not in AUDIO_EXTS:
+            continue
+
+        # Match against owning track prefix
+        # Format: <prefix><stem_folder>/<filename>.wav
+        parts = [p for p in norm.split("/") if p]
+        if len(parts) < 3:
+            continue
+        stem_folder = parts[-2]
+        track_id = parts[-3]
+        candidate_prefix = "/".join(parts[:-2]) + "/"
+        if candidate_prefix in track_prefixes:
+            tracks[track_prefixes[candidate_prefix]].append((name, stem_folder))
+        elif track_id in track_prefixes.values():
+            tracks[track_id].append((name, stem_folder))
+
+    return dict(sorted(tracks.items()))
+
+
+def _pack_from_zip(
+    zip_path: Path,
+    out_dir: Path,
+    sample_rate: int,
+    fmt: str,
+    subtype: str,
+    val_ratio: float,
+    test_ratio: float,
+    seed: int,
+    max_tracks: Optional[int],
+) -> List[Dict]:
+    manifest_tracks: List[Dict] = []
+    t0 = time.perf_counter()
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        track_map = _discover_zip_tracks(zf)
+        track_ids = list(track_map.keys())
+        if max_tracks is not None:
+            track_ids = track_ids[:max_tracks]
+
+        split_map = assign_splits(track_ids, val_ratio, test_ratio, seed)
+        total = len(track_ids)
+        print(f"Streaming {total} tracks directly from {zip_path} -> {out_dir} ({fmt}/{subtype})")
+
+        for idx, tid in enumerate(track_ids, start=1):
+            track_dir = out_dir / tid
+            meta_file = track_dir / ".meta.json"
+
+            # Resume support if this track was already packed
+            if meta_file.is_file() and all((track_dir / f"{s}.{fmt}").is_file() for s in STEM_NAMES):
+                cached = json.loads(meta_file.read_text(encoding="utf-8"))
+                manifest_tracks.append(
+                    {
+                        "track_id": tid,
+                        "split": split_map[tid],
+                        **cached,
+                    }
+                )
+                if idx % 20 == 0 or idx == total:
+                    print(f"  [{idx}/{total}] resumed cached {tid}")
+                continue
+
+            grouped: Dict[str, List[np.ndarray]] = {name: [] for name in STEM_NAMES}
+            for member_name, raw_stem in track_map[tid]:
+                key = str(raw_stem).lower().strip()
+                target_stem = DIRECT_STEM_MAP.get(key, "other")
+                raw_bytes = zf.read(member_name)
+                audio, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=True)
+                arr = _to_stereo(audio)
+                if sr != sample_rate:
+                    arr = np.stack(
+                        [
+                            librosa.resample(arr[0], orig_sr=sr, target_sr=sample_rate),
+                            librosa.resample(arr[1], orig_sr=sr, target_sr=sample_rate),
+                        ],
+                        axis=0,
+                    ).astype(np.float32)
+                grouped[target_stem].append(arr)
+
+            res = _write_packed_track(track_dir, grouped, sample_rate, fmt, subtype)
+            if res is None:
+                print(f"  [skip] {tid}: no readable audio stems")
+                continue
+
+            length, active_stems = res
+            manifest_tracks.append(
+                {
+                    "track_id": tid,
+                    "split": split_map[tid],
+                    "num_frames": int(length),
+                    "sample_rate": int(sample_rate),
+                    "active_stems": active_stems,
+                }
+            )
+            if idx % 10 == 0 or idx == total or idx == 1:
+                elapsed = time.perf_counter() - t0
+                rate = elapsed / idx
+                eta_min = (total - idx) * rate / 60.0
+                print(
+                    f"  [{idx}/{total}] packed {tid} ({length / sample_rate:.1f}s, "
+                    f"split={split_map[tid]}) | elapsed={elapsed / 60:.1f}m | eta={eta_min:.1f}m"
+                )
+
+    return manifest_tracks
+
+
+def _pack_from_dir(
+    moisesdb_path: str,
+    out_dir: Path,
+    sample_rate: int,
+    fmt: str,
+    subtype: str,
+    val_ratio: float,
+    test_ratio: float,
+    seed: int,
+    max_tracks: Optional[int],
+) -> List[Dict]:
+    try:
+        from moisesdb.dataset import MoisesDB
+    except ImportError as exc:
+        raise SystemExit(
+            "moisesdb is not installed. Run: pip install git+https://github.com/moises-ai/moises-db.git "
+            "(or pass --zip-path instead)."
+        ) from exc
+
+    db = MoisesDB(data_path=moisesdb_path, sample_rate=sample_rate)
+    total = len(db) if max_tracks is None else min(len(db), max_tracks)
+    track_ids = [str(db[i].id) for i in range(total)]
+    split_map = assign_splits(track_ids, val_ratio, test_ratio, seed)
+
+    manifest_tracks: List[Dict] = []
+    print(f"Packing {total} MoisesDB tracks from {moisesdb_path} -> {out_dir} ({fmt}/{subtype})")
+    for i in range(total):
+        track = db[i]
+        tid = str(track.id)
+        track_dir = out_dir / tid
+
+        grouped: Dict[str, List[np.ndarray]] = {name: [] for name in STEM_NAMES}
+        for raw_name, raw_audio in track.stems.items():
+            key = str(raw_name).lower().strip()
+            target_stem = DIRECT_STEM_MAP.get(key, "other")
+            grouped[target_stem].append(_to_stereo(raw_audio))
+
+        res = _write_packed_track(track_dir, grouped, sample_rate, fmt, subtype)
+        if res is None:
+            print(f"  [skip] {tid}: no audio stems")
+            continue
+
+        length, active_stems = res
+        manifest_tracks.append(
+            {
+                "track_id": tid,
+                "split": split_map[tid],
+                "num_frames": int(length),
+                "sample_rate": int(sample_rate),
+                "active_stems": active_stems,
+            }
+        )
+        if (i + 1) % 10 == 0 or (i + 1) == total:
+            print(f"  [{i + 1}/{total}] packed {tid} ({length / sample_rate:.1f}s, split={split_map[tid]})")
+
+    return manifest_tracks
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Pack MoisesDB into compact 6-stem FLAC/WAV tracks.")
-    p.add_argument("--moisesdb-path", type=str, required=True, help="Root folder of extracted MoisesDB.")
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--zip-path", type=str, help="Path to moisesdb.zip (streams directly, zero extraction).")
+    src.add_argument("--moisesdb-path", type=str, help="Root folder of already-extracted MoisesDB.")
     p.add_argument("--output-dir", type=str, required=True, help="Destination directory for packed 6-stem tracks.")
     p.add_argument("--sample-rate", type=int, default=SAMPLE_RATE)
     p.add_argument("--format", type=str, choices=["flac", "wav"], default="flac")
@@ -91,75 +338,33 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    try:
-        from moisesdb.dataset import MoisesDB
-    except ImportError as exc:
-        raise SystemExit(
-            "moisesdb is not installed. Run: pip install git+https://github.com/moises-ai/moises-db.git"
-        ) from exc
-
-    db = MoisesDB(data_path=args.moisesdb_path, sample_rate=args.sample_rate)
-    total = len(db) if args.max_tracks is None else min(len(db), args.max_tracks)
-    track_ids = [str(db[i].id) for i in range(total)]
-    split_map = assign_splits(track_ids, args.val_ratio, args.test_ratio, args.seed)
-
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    manifest_tracks: List[Dict] = []
 
-    print(f"Packing {total} MoisesDB tracks -> {out_dir} ({args.format}/{args.subtype})")
-    for i in range(total):
-        track = db[i]
-        tid = str(track.id)
-        track_dir = out_dir / tid
-        track_dir.mkdir(parents=True, exist_ok=True)
-
-        grouped: Dict[str, List[np.ndarray]] = {name: [] for name in STEM_NAMES}
-        for raw_name, raw_audio in track.stems.items():
-            key = str(raw_name).lower().strip()
-            target_stem = DIRECT_STEM_MAP.get(key, "other")
-            grouped[target_stem].append(_to_stereo(raw_audio))
-
-        all_arrays = [a for g in grouped.values() for a in g]
-        if not all_arrays:
-            print(f"  [skip] {tid}: no audio stems")
-            continue
-
-        length = max(a.shape[-1] for a in all_arrays)
-        active_stems: Dict[str, bool] = {}
-
-        # Peak-normalize only if any stem exceeds 1.0 to avoid PCM_16 clipping
-        summed: Dict[str, np.ndarray] = {}
-        peak = 1.0
-        for stem in STEM_NAMES:
-            acc = np.zeros((2, length), dtype=np.float32)
-            for arr in grouped[stem]:
-                acc += _fit_len(arr, length)
-            summed[stem] = acc
-            peak = max(peak, float(np.max(np.abs(acc))))
-        scale = 0.99 / peak if peak > 1.0 else 1.0
-
-        for stem in STEM_NAMES:
-            arr = summed[stem] * scale
-            active_stems[stem] = bool(np.max(np.abs(arr)) > 1e-5)
-            sf.write(
-                str(track_dir / f"{stem}.{args.format}"),
-                arr.T,
-                args.sample_rate,
-                subtype=args.subtype,
-            )
-
-        manifest_tracks.append(
-            {
-                "track_id": tid,
-                "split": split_map[tid],
-                "num_frames": int(length),
-                "sample_rate": int(args.sample_rate),
-                "active_stems": active_stems,
-            }
+    if args.zip_path:
+        manifest_tracks = _pack_from_zip(
+            zip_path=Path(args.zip_path),
+            out_dir=out_dir,
+            sample_rate=args.sample_rate,
+            fmt=args.format,
+            subtype=args.subtype,
+            val_ratio=args.val_ratio,
+            test_ratio=args.test_ratio,
+            seed=args.seed,
+            max_tracks=args.max_tracks,
         )
-        if (i + 1) % 10 == 0 or (i + 1) == total:
-            print(f"  [{i + 1}/{total}] packed {tid} ({length / args.sample_rate:.1f}s, split={split_map[tid]})")
+    else:
+        manifest_tracks = _pack_from_dir(
+            moisesdb_path=args.moisesdb_path,
+            out_dir=out_dir,
+            sample_rate=args.sample_rate,
+            fmt=args.format,
+            subtype=args.subtype,
+            val_ratio=args.val_ratio,
+            test_ratio=args.test_ratio,
+            seed=args.seed,
+            max_tracks=args.max_tracks,
+        )
 
     manifest = {
         "sample_rate": int(args.sample_rate),
@@ -170,7 +375,9 @@ def main() -> None:
     manifest_path = out_dir / "manifest.json"
     with manifest_path.open("w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
-    print(f"Wrote {manifest_path} ({len(manifest_tracks)} tracks).")
+
+    split_counts = {s: sum(1 for t in manifest_tracks if t["split"] == s) for s in ("train", "val", "test")}
+    print(f"Wrote {manifest_path} ({len(manifest_tracks)} tracks, splits={split_counts}).")
 
     if args.tar_out:
         tar_path = Path(args.tar_out)
