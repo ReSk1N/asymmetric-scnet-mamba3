@@ -17,6 +17,7 @@ from typing import List, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from .constants import AxisMixerType
 
@@ -269,9 +270,11 @@ class BiMamba3Block(nn.Module):
         chunk_size: int = 64,
         is_mimo: bool = False,
         mimo_rank: int = 4,
+        grad_checkpoint: bool | None = None,
     ) -> None:
         super().__init__()
         self.chunk_size = chunk_size
+        self.grad_checkpoint = (not HAS_MAMBA3_KERNEL) if grad_checkpoint is None else bool(grad_checkpoint)
         self.norm = RMSNorm(dim)
 
         def _make_direction() -> nn.Module:
@@ -307,7 +310,11 @@ class BiMamba3Block(nn.Module):
         pad_len = (-seq_len) % self.chunk_size
         if pad_len > 0 and HAS_MAMBA3_KERNEL:
             seq = F.pad(seq, (0, 0, 0, pad_len))
-        return mixer(seq)[:, :seq_len, :]
+        if self.grad_checkpoint and self.training and torch.is_grad_enabled():
+            out = checkpoint(mixer, seq, use_reentrant=False)
+        else:
+            out = mixer(seq)
+        return out[:, :seq_len, :]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x: [N, L, C] -> [N, L, C]."""

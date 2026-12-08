@@ -47,7 +47,7 @@ def resolve_amp(amp_arg: str, device: torch.device) -> tuple[bool, torch.dtype]:
         return True, torch.bfloat16
     if amp_arg == "fp16":
         return True, torch.float16
-    if torch.cuda.is_bf16_supported():
+    if torch.cuda.get_device_capability(device)[0] >= 8 and torch.cuda.is_bf16_supported():
         return True, torch.bfloat16
     return True, torch.float16
 
