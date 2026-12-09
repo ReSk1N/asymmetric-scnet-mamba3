@@ -116,6 +116,13 @@ class PrepackedSixStemDataset(Dataset):
         cross_track_remix_prob: float = 0.25,
         pitch_speed_prob: float = 0.0,
         max_semitones: float = 2.0,
+        weak_stem_prob: float = 0.0,
+        weak_stem_weights: Tuple[Tuple[str, float], ...] = (
+            ("other", 0.50),
+            ("guitar", 0.25),
+            ("piano", 0.25),
+        ),
+        weak_jitter_seconds: float = 0.5,
         reject_silent: bool = True,
         min_mix_rms: float = 5e-3,
         min_stem_rms: float = 1.5e-3,
@@ -139,6 +146,8 @@ class PrepackedSixStemDataset(Dataset):
         self.cross_track_remix_prob = float(cross_track_remix_prob) if self.is_train else 0.0
         self.pitch_speed_prob = float(pitch_speed_prob) if self.is_train else 0.0
         self.max_semitones = float(max_semitones)
+        self.weak_stem_prob = float(weak_stem_prob) if self.is_train else 0.0
+        self.weak_jitter_samples = int(round(max(0.0, float(weak_jitter_seconds)) * self.sample_rate))
         self.reject_silent = bool(reject_silent)
         self.min_mix_rms = float(min_mix_rms)
         self.min_stem_rms = float(min_stem_rms)
@@ -181,6 +190,32 @@ class PrepackedSixStemDataset(Dataset):
             ]
             for stem in STEM_NAMES
         }
+
+        # Audited weak-stem active window pools (train-only, populated by scripts/audit_active_windows.py).
+        raw_weak = [(s, float(w)) for s, w in weak_stem_weights if float(w) > 0.0]
+        total_w = sum(w for _, w in raw_weak)
+        self._weak_stem_probs: List[Tuple[str, float]] = (
+            [(s, w / total_w) for s, w in raw_weak] if total_w > 0.0 else []
+        )
+        self._weak_pools: Dict[str, List[Tuple[int, List[int]]]] = {}
+        for stem, _ in self._weak_stem_probs:
+            pool_entries: List[Tuple[int, List[int]]] = []
+            for idx, meta in enumerate(self.tracks):
+                wins = meta.get("active_windows", {}).get(stem)
+                if isinstance(wins, list) and len(wins) > 0:
+                    pool_entries.append((idx, wins))
+            self._weak_pools[stem] = pool_entries
+
+        if self.weak_stem_prob > 0.0:
+            if not self._weak_stem_probs:
+                raise ValueError("weak_stem_prob > 0 requires non-empty positive weak_stem_weights.")
+            missing_stems = [s for s, _ in self._weak_stem_probs if not self._weak_pools.get(s)]
+            if missing_stems:
+                raise ValueError(
+                    f"weak_stem_prob={self.weak_stem_prob} requires pre-audited `active_windows` "
+                    f"in manifest.json for stems {missing_stems}. "
+                    "Run `python scripts/audit_active_windows.py --data-dir <data_dir>` first."
+                )
 
     def __len__(self) -> int:
         return self.samples_per_epoch
@@ -274,6 +309,28 @@ class PrepackedSixStemDataset(Dataset):
         assert best_stems is not None
         return best_stems
 
+    def _sample_weak_stem_chunk(
+        self,
+        rng: np.random.Generator,
+        num_frames: int,
+    ) -> Tuple[int, str, Dict[str, np.ndarray]]:
+        """Sample a verified active window for a weak stem (`other`/`guitar`/`piano`) in real context."""
+        stems_list = [s for s, _ in self._weak_stem_probs]
+        probs = [p for _, p in self._weak_stem_probs]
+        focus_stem = str(rng.choice(stems_list, p=probs))
+        pool = self._weak_pools[focus_stem]
+        track_idx, win_starts = pool[int(rng.integers(0, len(pool)))]
+        meta = self.tracks[track_idx]
+        total_frames = int(meta["num_frames"])
+        max_start = max(0, total_frames - num_frames)
+        base_start = int(win_starts[int(rng.integers(0, len(win_starts)))])
+        if self.weak_jitter_samples > 0 and max_start > 0:
+            jitter = int(rng.integers(-self.weak_jitter_samples, self.weak_jitter_samples + 1))
+            start = max(0, min(max_start, base_start + jitter))
+        else:
+            start = max(0, min(max_start, base_start))
+        return track_idx, focus_stem, self._read_track_stems_at(meta, start, num_frames)
+
     def _sample_active_donor_stem(
         self,
         stem: str,
@@ -299,7 +356,17 @@ class PrepackedSixStemDataset(Dataset):
                 continue
 
             donor_max = max(0, int(donor_meta["num_frames"]) - n_frames)
-            donor_start = int(rng.integers(0, donor_max + 1)) if donor_max > 0 else 0
+            audited_wins = donor_meta.get("active_windows", {}).get(stem)
+            if isinstance(audited_wins, list) and len(audited_wins) > 0:
+                base_start = int(audited_wins[int(rng.integers(0, len(audited_wins)))])
+                jitter = (
+                    int(rng.integers(-self.weak_jitter_samples, self.weak_jitter_samples + 1))
+                    if self.weak_jitter_samples > 0
+                    else 0
+                )
+                donor_start = max(0, min(donor_max, base_start + jitter))
+            else:
+                donor_start = int(rng.integers(0, donor_max + 1)) if donor_max > 0 else 0
             chunk = _read_audio_chunk(donor_path, donor_start, n_frames)
             c_rms = _rms(chunk)
             if c_rms > best_rms:
@@ -334,8 +401,6 @@ class PrepackedSixStemDataset(Dataset):
             if self.is_train
             else np.random.default_rng(self.base_seed + index)
         )
-        track_idx = int(rng.integers(0, len(self.tracks))) if self.is_train else (index % len(self.tracks))
-
         # Optional coupled anti-aliased pitch & speed shift (up=100, down in [89..112] for +-2 semitones / +-10-12% speed)
         up, down = 100, 100
         if self.pitch_speed_prob > 0.0 and self.max_semitones > 0.0 and rng.random() < self.pitch_speed_prob:
@@ -344,10 +409,15 @@ class PrepackedSixStemDataset(Dataset):
             down = max(80, min(125, int(round(100.0 * ratio))))
         src_frames = int(round(self.segment_samples * down / float(up)))
 
-        stems = self._sample_active_track_chunk(track_idx, rng, index, num_frames=src_frames)
+        focus_stem: Optional[str] = None
+        if self.weak_stem_prob > 0.0 and rng.random() < self.weak_stem_prob:
+            track_idx, focus_stem, stems = self._sample_weak_stem_chunk(rng, num_frames=src_frames)
+        else:
+            track_idx = int(rng.integers(0, len(self.tracks))) if self.is_train else (index % len(self.tracks))
+            stems = self._sample_active_track_chunk(track_idx, rng, index, num_frames=src_frames)
         mix_rms = _rms(sum(stems.values()))
 
-        # 1. Training-only missing guitar / piano active donor injection (disabled when --no-donor-aug)
+        # 1. Training-only missing guitar / piano active donor injection (NEVER injects 'other')
         if self.augment_missing_gp:
             for stem in AUGMENTABLE_STEMS:
                 if _rms(stems[stem]) >= self.min_stem_rms:
@@ -360,9 +430,12 @@ class PrepackedSixStemDataset(Dataset):
                 if donor_seg is not None:
                     stems[stem] = stems[stem] + donor_seg
 
-        # 2. Optional cross-track stem remixing (only swaps stems ALREADY active in this chunk)
+        # 2. Optional cross-track stem remixing (only swaps stems ALREADY active in this chunk,
+        #    and preserves `focus_stem` when weak-stem oversampling selected this chunk)
         if self.cross_track_remix_prob > 0.0 and rng.random() < self.cross_track_remix_prob:
-            active_in_chunk = [s for s in STEM_NAMES if _rms(stems[s]) >= self.min_stem_rms]
+            active_in_chunk = [
+                s for s in STEM_NAMES if s != focus_stem and _rms(stems[s]) >= self.min_stem_rms
+            ]
             if active_in_chunk:
                 n_swap = min(len(active_in_chunk), int(rng.integers(1, 3)))
                 chosen = rng.choice(active_in_chunk, size=n_swap, replace=False)

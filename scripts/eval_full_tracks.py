@@ -18,22 +18,36 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import statistics
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import soundfile as sf
 import torch
+
+try:
+    from auraloss.freq import MultiResolutionSTFTLoss as _AuralossMRSTFT
+except ImportError:
+    _AuralossMRSTFT = None
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.constants import SAMPLE_RATE, STEM_NAMES
-from src.metrics import ACTIVE_MS_THRESHOLD, MDX2021_EPS, mdx2021_sdr
+from src.metrics import (
+    ACCEPTANCE_ACTIVE_RMS,
+    ACTIVE_MS_THRESHOLD,
+    MDX2021_EPS,
+    acceptance_mstft_parts,
+    acceptance_report,
+    acceptance_selection_key,
+    mdx2021_sdr,
+)
 from src.model import build_model
 
 
@@ -117,20 +131,74 @@ def apply_postproc_modes(
     }
 
 
-def _summarize_scores(scores: Dict[str, List[float]]) -> Dict[str, object]:
+@torch.no_grad()
+def _compute_stem_mstft(
+    est_stem: torch.Tensor,
+    ref_stem: torch.Tensor,
+    auraloss_fn: Optional[torch.nn.Module],
+    device: torch.device,
+) -> Tuple[float, Optional[float]]:
+    """Compute (acceptance_mstft, auraloss_mstft) on one `[2, L]` stem with OOM CPU fallback."""
+    def _run(dev: torch.device) -> Tuple[float, Optional[float]]:
+        e = est_stem.to(dev, dtype=torch.float32)
+        r = ref_stem.to(dev, dtype=torch.float32)
+        acc_val = float(acceptance_mstft_parts(r, e)["mstft"].item())
+        aur_val: Optional[float] = None
+        if auraloss_fn is not None:
+            fn = auraloss_fn.to(dev)
+            aur_val = float(fn(e.unsqueeze(0), r.unsqueeze(0)).item())
+        return acc_val, aur_val
+
+    try:
+        return _run(device)
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        return _run(torch.device("cpu"))
+
+
+def _summarize_metric(scores: Dict[str, List[float]], ndigits: int = 3) -> Tuple[Dict[str, Optional[float]], Dict[str, Optional[float]], Optional[float], Optional[float]]:
     mean_d: Dict[str, Optional[float]] = {}
     med_d: Dict[str, Optional[float]] = {}
     for stem in STEM_NAMES:
         vals = scores[stem]
-        mean_d[stem] = round(sum(vals) / len(vals), 3) if vals else None
-        med_d[stem] = round(statistics.median(vals), 3) if vals else None
+        mean_d[stem] = round(sum(vals) / len(vals), ndigits) if vals else None
+        med_d[stem] = round(statistics.median(vals), ndigits) if vals else None
     valid_m = [v for v in mean_d.values() if v is not None]
     valid_med = [v for v in med_d.values() if v is not None]
+    overall_mean = round(sum(valid_m) / len(valid_m), ndigits) if valid_m else None
+    overall_med = round(sum(valid_med) / len(valid_med), ndigits) if valid_med else None
+    return mean_d, med_d, overall_mean, overall_med
+
+
+def _summarize_mode(
+    sdr_scores: Dict[str, List[float]],
+    acc_mstft_scores: Dict[str, List[float]],
+    aur_mstft_scores: Dict[str, List[float]],
+) -> Dict[str, object]:
+    mean_sdr, med_sdr, ov_mean_sdr, ov_med_sdr = _summarize_metric(sdr_scores, ndigits=3)
+    mean_acc, med_acc, ov_mean_acc, ov_med_acc = _summarize_metric(acc_mstft_scores, ndigits=4)
+    mean_aur, med_aur, ov_mean_aur, ov_med_aur = _summarize_metric(aur_mstft_scores, ndigits=4)
+    valid_acc = [v for v in mean_acc.values() if v is not None]
+    valid_aur = [v for v in mean_aur.values() if v is not None]
+    acc_rep = acceptance_report(mean_sdr, mean_acc)
+    sel_key = acceptance_selection_key(mean_sdr, mean_acc)
     return {
-        "mean_sdr_db": mean_d,
-        "median_sdr_db": med_d,
-        "overall_mean_sdr_db": round(sum(valid_m) / len(valid_m), 3) if valid_m else None,
-        "overall_median_sdr_db": round(sum(valid_med) / len(valid_med), 3) if valid_med else None,
+        "mean_sdr_db": mean_sdr,
+        "median_sdr_db": med_sdr,
+        "overall_mean_sdr_db": ov_mean_sdr,
+        "overall_median_sdr_db": ov_med_sdr,
+        "mean_acceptance_mstft": mean_acc,
+        "median_acceptance_mstft": med_acc,
+        "overall_mean_acceptance_mstft": ov_mean_acc,
+        "overall_median_acceptance_mstft": ov_med_acc,
+        "max_acceptance_mstft": round(max(valid_acc), 4) if valid_acc else None,
+        "mean_auraloss_mstft": mean_aur,
+        "median_auraloss_mstft": med_aur,
+        "overall_mean_auraloss_mstft": ov_mean_aur,
+        "overall_median_auraloss_mstft": ov_med_aur,
+        "max_auraloss_mstft": round(max(valid_aur), 4) if valid_aur else None,
+        "acceptance_check": acc_rep,
+        "selection_key": list(sel_key),
     }
 
 
@@ -178,7 +246,14 @@ def main() -> None:
         raise SystemExit(f"No tracks found for split={args.split!r}")
 
     chunk_samples = int(round(args.chunk_seconds * sr))
-    scores_by_mode: Dict[str, Dict[str, List[float]]] = {
+    auraloss_fn = _AuralossMRSTFT().to(device) if _AuralossMRSTFT is not None else None
+    sdr_scores_by_mode: Dict[str, Dict[str, List[float]]] = {
+        mode: {name: [] for name in STEM_NAMES} for mode in POSTPROC_MODES
+    }
+    acc_mstft_by_mode: Dict[str, Dict[str, List[float]]] = {
+        mode: {name: [] for name in STEM_NAMES} for mode in POSTPROC_MODES
+    }
+    aur_mstft_by_mode: Dict[str, Dict[str, List[float]]] = {
         mode: {name: [] for name in STEM_NAMES} for mode in POSTPROC_MODES
     }
     track_reports: List[Dict] = []
@@ -219,31 +294,61 @@ def main() -> None:
         active_meta = meta.get("active_stems", {})
         mode_outputs = apply_postproc_modes(pred_stems, mixture)
         per_mode_track_sdrs: Dict[str, Dict[str, Optional[float]]] = {}
+        per_mode_track_acc_mstft: Dict[str, Dict[str, Optional[float]]] = {}
+        per_mode_track_aur_mstft: Dict[str, Dict[str, Optional[float]]] = {}
 
         for mode, out_stems in mode_outputs.items():
             sdrs = mdx2021_sdr(out_stems, target_stems, eps=MDX2021_EPS)  # [6]
             t_sdrs: Dict[str, Optional[float]] = {}
+            t_acc_m: Dict[str, Optional[float]] = {}
+            t_aur_m: Dict[str, Optional[float]] = {}
             for k, stem in enumerate(STEM_NAMES):
-                if (not active_meta.get(stem, True)) or float(ref_ms[k].item()) <= ACTIVE_MS_THRESHOLD:
+                ms_k = float(ref_ms[k].item())
+                rms_k = math.sqrt(max(0.0, ms_k))
+                meta_on = bool(active_meta.get(stem, True))
+
+                if (not meta_on) or ms_k <= ACTIVE_MS_THRESHOLD:
                     t_sdrs[stem] = None
                 else:
                     val = float(sdrs[k].item())
                     t_sdrs[stem] = round(val, 3)
-                    scores_by_mode[mode][stem].append(val)
+                    sdr_scores_by_mode[mode][stem].append(val)
+
+                if (not meta_on) or rms_k < ACCEPTANCE_ACTIVE_RMS:
+                    t_acc_m[stem] = None
+                    t_aur_m[stem] = None
+                else:
+                    acc_val, aur_val = _compute_stem_mstft(
+                        out_stems[k], target_stems[k], auraloss_fn, device
+                    )
+                    t_acc_m[stem] = round(acc_val, 4)
+                    acc_mstft_by_mode[mode][stem].append(acc_val)
+                    if aur_val is not None and ms_k > ACTIVE_MS_THRESHOLD:
+                        t_aur_m[stem] = round(aur_val, 4)
+                        aur_mstft_by_mode[mode][stem].append(aur_val)
+                    else:
+                        t_aur_m[stem] = None
+
             per_mode_track_sdrs[mode] = t_sdrs
+            per_mode_track_acc_mstft[mode] = t_acc_m
+            per_mode_track_aur_mstft[mode] = t_aur_m
 
         track_reports.append(
             {
                 "track_id": tid,
                 "artist": meta.get("artist"),
                 "sdrs_db": per_mode_track_sdrs["direct"],
+                "acceptance_mstft": per_mode_track_acc_mstft["direct"],
+                "auraloss_mstft": per_mode_track_aur_mstft["direct"],
                 "modes": per_mode_track_sdrs,
+                "modes_acceptance_mstft": per_mode_track_acc_mstft,
+                "modes_auraloss_mstft": per_mode_track_aur_mstft,
             }
         )
         print(
-            f"  [{idx:02d}/{len(tracks):02d}] {tid} | direct={per_mode_track_sdrs['direct']} "
-            f"| res_other={per_mode_track_sdrs['residual_other']['other']} "
-            f"| eq_other={per_mode_track_sdrs['equal_proj']['other']}"
+            f"  [{idx:02d}/{len(tracks):02d}] {tid} | direct_sdr={per_mode_track_sdrs['direct']} "
+            f"| eq_other_sdr={per_mode_track_sdrs['equal_proj']['other']} "
+            f"| eq_other_mstft={per_mode_track_acc_mstft['equal_proj']['other']}"
         )
 
         if save_dir is not None:
@@ -252,13 +357,28 @@ def main() -> None:
             for k, stem in enumerate(STEM_NAMES):
                 sf.write(str(out_track_dir / f"{stem}.wav"), pred_stems[k].numpy().T, sr, subtype="PCM_16")
 
-    summaries = {mode: _summarize_scores(scores_by_mode[mode]) for mode in POSTPROC_MODES}
+    summaries = {
+        mode: _summarize_mode(
+            sdr_scores_by_mode[mode],
+            acc_mstft_by_mode[mode],
+            aur_mstft_by_mode[mode],
+        )
+        for mode in POSTPROC_MODES
+    }
     elapsed = time.perf_counter() - t0
-    print(f"\n=== Full-Track MDX 2021 SDR Comparison ({args.split}, {len(tracks)} songs, {elapsed:.1f}s) ===")
+    print(f"\n=== Full-Track Evaluation ({args.split}, {len(tracks)} songs, {elapsed:.1f}s) ===")
     for mode in POSTPROC_MODES:
         s = summaries[mode]
-        print(f"[{mode:14s}] Mean   : {s['mean_sdr_db']} | Avg = {s['overall_mean_sdr_db']} dB")
-        print(f"[{mode:14s}] Median : {s['median_sdr_db']} | Avg = {s['overall_median_sdr_db']} dB")
+        acc = s["acceptance_check"]
+        status = "PASS" if acc["passed"] else "FAIL"
+        print(f"\n--- Mode: {mode} [Acceptance: {status}] ---")
+        print(f"  SDR Mean (dB)        : {s['mean_sdr_db']} | Avg = {s['overall_mean_sdr_db']} dB")
+        print(f"  SDR Median (dB)      : {s['median_sdr_db']} | Avg = {s['overall_median_sdr_db']} dB")
+        print(f"  Accept M-STFT Mean   : {s['mean_acceptance_mstft']} | Avg = {s['overall_mean_acceptance_mstft']} (Max = {s['max_acceptance_mstft']})")
+        print(f"  Accept M-STFT Median : {s['median_acceptance_mstft']} | Avg = {s['overall_median_acceptance_mstft']}")
+        if auraloss_fn is not None:
+            print(f"  Auraloss M-STFT Mean : {s['mean_auraloss_mstft']} | Avg = {s['overall_mean_auraloss_mstft']} (Max = {s['max_auraloss_mstft']})")
+        print(f"  Failed SDR (<5.0)    : {acc['failed_sdr_stems']} | Failed M-STFT (>=1.3): {acc['failed_mstft_stems']}")
 
     if args.output_json:
         out_path = Path(args.output_json)
@@ -272,11 +392,14 @@ def main() -> None:
             "median_sdr_db": summaries["direct"]["median_sdr_db"],
             "overall_mean_sdr_db": summaries["direct"]["overall_mean_sdr_db"],
             "overall_median_sdr_db": summaries["direct"]["overall_median_sdr_db"],
+            "mean_acceptance_mstft": summaries["direct"]["mean_acceptance_mstft"],
+            "mean_auraloss_mstft": summaries["direct"]["mean_auraloss_mstft"],
+            "acceptance_check": summaries["direct"]["acceptance_check"],
             "modes": summaries,
             "tracks": track_reports,
         }
         out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        print(f"Saved detailed evaluation report -> {out_path}")
+        print(f"\nSaved detailed evaluation report -> {out_path}")
 
 
 if __name__ == "__main__":

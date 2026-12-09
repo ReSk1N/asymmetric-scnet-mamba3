@@ -28,7 +28,14 @@ from src.dataset import PrepackedSixStemDataset, SyntheticSixStemDataset
 from src.ema import ModelEMA
 from src.layers import HAS_MAMBA3_KERNEL
 from src.loss import SixStemLoss
-from src.metrics import ACTIVE_MS_THRESHOLD, MDX2021_EPS, compute_sdr_per_stem
+from src.metrics import (
+    ACCEPTANCE_ACTIVE_RMS,
+    ACTIVE_MS_THRESHOLD,
+    MDX2021_EPS,
+    acceptance_mstft_parts,
+    acceptance_report,
+    acceptance_selection_key,
+)
 from src.model import build_model
 
 
@@ -46,6 +53,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--remix-prob", type=float, default=0.25, help="Probability of cross-track stem remixing.")
     p.add_argument("--pitch-speed-prob", type=float, default=0.0, help="Probability of coupled +-semitones/speed resampling.")
     p.add_argument("--max-semitones", type=float, default=2.0, help="Max +-semitone shift for pitch/speed resampling.")
+    p.add_argument("--weak-stem-prob", type=float, default=0.0, help="Probability of sampling an audited active weak-stem (other/guitar/piano) window.")
     p.add_argument("--no-reject-silent", action="store_true", help="Disable active-segment silence rejection.")
     p.add_argument("--num-workers", type=int, default=None, help="DataLoader workers (auto-tuned if omitted).")
 
@@ -73,11 +81,18 @@ def parse_args() -> argparse.Namespace:
     # Loss weights
     p.add_argument("--sdr-weight", type=float, default=0.1, help="Weight on negative MDX-2021 SDR loss (dB).")
     p.add_argument("--mstft-weight", type=float, default=1.0, help="Weight on auraloss 0.4.0 default M-STFT loss.")
-    p.add_argument("--mix-weight", type=float, default=0.0, help="Optional weight on mixture consistency L1 loss.")
+    p.add_argument("--mix-weight", type=float, default=0.0, help="Optional weight on soft mixture consistency loss.")
+    p.add_argument("--sdr-guard-weight", type=float, default=0.0, help="Weight on weak-stem dB hinge guard ReLU(margin - SDR).")
+    p.add_argument("--sdr-margin-db", type=float, default=6.0, help="Target SDR margin (dB) for sdr_guard.")
+    p.add_argument("--complex-weight", type=float, default=0.0, help="Weight on stereo normalized complex STFT L1 loss.")
+    p.add_argument("--low-energy-weight", type=float, default=0.0, help="Weight on quiet-bin log over-prediction penalty.")
+    p.add_argument("--stem-excess-weight", type=float, default=0.0, help="Weight on mean & worst-stem M-STFT excess penalty.")
+    p.add_argument("--stem-mstft-target", type=float, default=1.25, help="Per-stem M-STFT target for stem excess penalty.")
 
     # Checkpointing & logging
     p.add_argument("--checkpoint-dir", type=str, default="checkpoints")
     p.add_argument("--resume", action="store_true", help="Resume from <checkpoint-dir>/latest.pt if present.")
+    p.add_argument("--init-checkpoint", type=str, default=None, help="Warm-start weights from a prior checkpoint (ignored if --resume loads latest.pt).")
     p.add_argument("--log-every", type=int, default=10)
     return p.parse_args()
 
@@ -138,7 +153,17 @@ def train_one_epoch(
     model.train()
     optimizer.zero_grad(set_to_none=True)
 
-    totals = {"loss": 0.0, "sdr_loss": 0.0, "mstft_loss": 0.0, "mix_loss": 0.0}
+    totals = {
+        "loss": 0.0,
+        "sdr_loss": 0.0,
+        "mstft_loss": 0.0,
+        "mix_loss": 0.0,
+        "sdr_guard": 0.0,
+        "complex_loss": 0.0,
+        "low_energy_over": 0.0,
+        "excess_mean": 0.0,
+        "excess_max": 0.0,
+    }
     n_batches = 0
     cur_lr = lr_for_step(global_step, total_opt_steps, warmup_steps, base_lr, min_lr)
     last_grad_norm = 0.0
@@ -181,16 +206,23 @@ def train_one_epoch(
 
         if step % log_every == 0 or step == len(loader):
             dt = time.perf_counter() - t0
-            mix_str = (
-                f", mix={totals['mix_loss'] / n_batches:.4f}"
-                if criterion.mix_consistency_weight > 0.0
-                else ""
-            )
+            extras: List[str] = []
+            if criterion.mix_consistency_weight > 0.0:
+                extras.append(f"mix={totals['mix_loss'] / n_batches:.4f}")
+            if criterion.sdr_guard_weight > 0.0:
+                extras.append(f"grd={totals['sdr_guard'] / n_batches:.3f}")
+            if criterion.complex_weight > 0.0:
+                extras.append(f"cplx={totals['complex_loss'] / n_batches:.4f}")
+            if criterion.low_energy_over_weight > 0.0:
+                extras.append(f"low={totals['low_energy_over'] / n_batches:.4f}")
+            if criterion.stem_excess_mean_weight > 0.0 or criterion.stem_excess_max_weight > 0.0:
+                extras.append(f"exc={totals['excess_max'] / n_batches:.4f}")
+            extra_str = (", " + ", ".join(extras)) if extras else ""
             print(
                 f"  [epoch {epoch:03d} | step {step:04d}/{len(loader):04d}] "
                 f"loss={totals['loss'] / n_batches:.4f} "
                 f"(sdr={totals['sdr_loss'] / n_batches:.3f} dB, "
-                f"mstft={totals['mstft_loss'] / n_batches:.4f}{mix_str}) "
+                f"mstft={totals['mstft_loss'] / n_batches:.4f}{extra_str}) "
                 f"lr={cur_lr:.2e} gnorm={last_grad_norm:.2f} [{dt:.1f}s]"
             )
 
@@ -218,6 +250,8 @@ def validate(
     song_ref_energy = torch.zeros((n_tracks, n_stems), dtype=torch.float64)
     song_err_energy = torch.zeros((n_tracks, n_stems), dtype=torch.float64)
     song_num_elems = torch.zeros((n_tracks,), dtype=torch.float64)
+    stem_mstft_sums = [0.0] * n_stems
+    stem_mstft_counts = [0] * n_stems
 
     sample_offset = 0
     for mixture, targets in loader:
@@ -237,6 +271,16 @@ def validate(
         t_f = targets.detach().float()
         ref_e = t_f.pow(2).sum(dim=(-2, -1)).double().cpu()  # [B, K]
         err_e = (t_f - p_f).pow(2).sum(dim=(-2, -1)).double().cpu()  # [B, K]
+
+        chunk_rms = t_f.pow(2).mean(dim=(-2, -1)).sqrt()  # [B, K]
+        mstft_active = chunk_rms >= ACCEPTANCE_ACTIVE_RMS
+        if bool(mstft_active.any()):
+            active_mstfts = acceptance_mstft_parts(t_f[mstft_active], p_f[mstft_active])["mstft"].cpu()
+            active_coords = mstft_active.nonzero(as_tuple=False).cpu()
+            for val_m, coord in zip(active_mstfts.tolist(), active_coords.tolist()):
+                k = int(coord[1])
+                stem_mstft_sums[k] += float(val_m)
+                stem_mstft_counts[k] += 1
 
         for b in range(bsz):
             t_idx = (sample_offset + b) % n_tracks
@@ -264,10 +308,25 @@ def validate(
     valid_sdrs = [v for v in stem_sdrs.values() if v is not None]
     mean_sdr = round(sum(valid_sdrs) / len(valid_sdrs), 3) if valid_sdrs else None
 
+    stem_mstfts: Dict[str, Optional[float]] = {
+        stem: (round(stem_mstft_sums[k] / stem_mstft_counts[k], 4) if stem_mstft_counts[k] > 0 else None)
+        for k, stem in enumerate(STEM_NAMES)
+    }
+    valid_mstfts = [v for v in stem_mstfts.values() if v is not None]
+    mean_mstft = round(sum(valid_mstfts) / len(valid_mstfts), 4) if valid_mstfts else None
+    max_mstft = round(max(valid_mstfts), 4) if valid_mstfts else None
+    acc_rep = acceptance_report(stem_sdrs, stem_mstfts)
+    sel_key = acceptance_selection_key(stem_sdrs, stem_mstfts)
+
     return {
         "val_loss": total_loss / max(1, n_batches),
         "val_mean_sdr": mean_sdr,
         "val_stem_sdr": stem_sdrs,
+        "val_mean_mstft": mean_mstft,
+        "val_max_mstft": max_mstft,
+        "val_stem_mstft": stem_mstfts,
+        "val_acceptance": acc_rep,
+        "val_selection_key": list(sel_key),
     }
 
 
@@ -325,6 +384,7 @@ def main() -> None:
             cross_track_remix_prob=args.remix_prob,
             pitch_speed_prob=args.pitch_speed_prob,
             max_semitones=args.max_semitones,
+            weak_stem_prob=args.weak_stem_prob,
             reject_silent=(not args.no_reject_silent),
             seed=args.seed,
         )
@@ -385,6 +445,13 @@ def main() -> None:
         sdr_weight=args.sdr_weight,
         mstft_weight=args.mstft_weight,
         mix_consistency_weight=args.mix_weight,
+        sdr_guard_weight=args.sdr_guard_weight,
+        sdr_margin_db=args.sdr_margin_db,
+        complex_weight=args.complex_weight,
+        low_energy_over_weight=args.low_energy_weight,
+        stem_excess_mean_weight=args.stem_excess_weight,
+        stem_excess_max_weight=args.stem_excess_weight,
+        stem_mstft_target=args.stem_mstft_target,
     ).to(device)
     optimizer = torch.optim.AdamW(model.configure_param_groups(weight_decay=args.weight_decay), lr=args.lr)
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
@@ -397,6 +464,7 @@ def main() -> None:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     latest_path = ckpt_dir / "latest.pt"
     best_sdr_path = ckpt_dir / "best.pt"
+    best_balanced_path = ckpt_dir / "best_balanced.pt"
     best_loss_path = ckpt_dir / "best_loss.pt"
     history_path = ckpt_dir / "metrics.jsonl"
 
@@ -404,6 +472,7 @@ def main() -> None:
     global_step = 0
     best_val_loss = float("inf")
     best_val_sdr = float("-inf")
+    best_selection_key: Tuple[int, float, float, float] = (0, -1e30, -1e30, -1e30)
 
     if args.resume and latest_path.is_file():
         ckpt = torch.load(latest_path, map_location=device, weights_only=False)
@@ -424,9 +493,34 @@ def main() -> None:
         global_step = int(ckpt.get("global_step", start_epoch * steps_per_epoch))
         best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
         best_val_sdr = float(ckpt.get("best_val_sdr", float("-inf")))
+        raw_sel = ckpt.get("best_selection_key")
+        if isinstance(raw_sel, (list, tuple)) and len(raw_sel) == 4:
+            best_selection_key = (int(raw_sel[0]), float(raw_sel[1]), float(raw_sel[2]), float(raw_sel[3]))
         print(
             f"Resumed from {latest_path} at epoch {start_epoch} / step {global_step} "
             f"(best_val_sdr={best_val_sdr:.3f} dB, best_val_loss={best_val_loss:.4f})"
+        )
+    elif args.init_checkpoint:
+        init_path = Path(args.init_checkpoint)
+        if not init_path.is_file():
+            raise FileNotFoundError(f"--init-checkpoint not found: {init_path}")
+        init_ckpt = torch.load(init_path, map_location=device, weights_only=False)
+        saved_kernel = init_ckpt.get("has_mamba3_kernel")
+        if saved_kernel is not None and bool(saved_kernel) != HAS_MAMBA3_KERNEL:
+            raise RuntimeError(
+                f"Init checkpoint {init_path} was saved with HAS_MAMBA3_KERNEL={saved_kernel}, "
+                f"but current environment has HAS_MAMBA3_KERNEL={HAS_MAMBA3_KERNEL}."
+            )
+        if init_ckpt.get("ema") is not None and "model" in init_ckpt["ema"]:
+            model.load_state_dict(init_ckpt["ema"]["model"])
+            init_src = "EMA"
+        else:
+            model.load_state_dict(init_ckpt["model"])
+            init_src = "raw"
+        if ema is not None:
+            ema = ModelEMA(model, decay=args.ema_decay)
+        print(
+            f"Warm-started from {init_path} ({init_src} weights, source epoch={init_ckpt.get('epoch', '?')})"
         )
 
     for epoch in range(start_epoch, args.epochs):
@@ -467,16 +561,28 @@ def main() -> None:
         val_loss = float(val_metrics["val_loss"])
         val_sdr = val_metrics["val_mean_sdr"]
         val_sdr_num = float(val_sdr) if val_sdr is not None else float("-inf")
+        raw_sel_cur = val_metrics["val_selection_key"]
+        cur_sel_key = (
+            int(raw_sel_cur[0]),
+            float(raw_sel_cur[1]),
+            float(raw_sel_cur[2]),
+            float(raw_sel_cur[3]),
+        )
         tag = "EMA" if ema is not None else "raw"
         print(
             f"  [val/{tag}] loss={val_loss:.4f} | mean_sdr={val_sdr} dB | "
-            f"stems={val_metrics['val_stem_sdr']}"
+            f"mean_mstft={val_metrics['val_mean_mstft']} (max={val_metrics['val_max_mstft']})"
         )
+        print(f"    sdr   : {val_metrics['val_stem_sdr']}")
+        print(f"    mstft : {val_metrics['val_stem_mstft']}")
 
         is_best_sdr = val_sdr_num > best_val_sdr
+        is_best_balanced = cur_sel_key > best_selection_key
         is_best_loss = val_loss < best_val_loss
         if is_best_sdr:
             best_val_sdr = val_sdr_num
+        if is_best_balanced:
+            best_selection_key = cur_sel_key
         if is_best_loss:
             best_val_loss = val_loss
 
@@ -500,12 +606,19 @@ def main() -> None:
             "scaler": scaler.state_dict(),
             "best_val_loss": best_val_loss,
             "best_val_sdr": best_val_sdr,
+            "best_selection_key": list(best_selection_key),
             "args": vars(args),
         }
         torch.save(state, latest_path)
         if is_best_sdr:
             torch.save(state, best_sdr_path)
             print(f"  [ckpt] saved new best SDR -> {best_sdr_path} (val_mean_sdr={best_val_sdr:.3f} dB)")
+        if is_best_balanced:
+            torch.save(state, best_balanced_path)
+            print(
+                f"  [ckpt] saved new best balanced -> {best_balanced_path} "
+                f"(sel_key={best_selection_key}, mean_sdr={val_sdr} dB, max_mstft={val_metrics['val_max_mstft']})"
+            )
         if is_best_loss:
             torch.save(state, best_loss_path)
 

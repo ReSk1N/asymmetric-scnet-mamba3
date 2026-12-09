@@ -26,7 +26,12 @@ from src.constants import SAMPLE_RATE, STEM_NAMES
 from src.ema import ModelEMA
 from src.layers import HAS_MAMBA3_KERNEL
 from src.loss import SixStemLoss
-from src.metrics import compute_sdr_per_stem
+from src.metrics import (
+    acceptance_mstft_parts,
+    acceptance_report,
+    acceptance_selection_key,
+    compute_sdr_per_stem,
+)
 from src.model import build_model
 
 
@@ -38,6 +43,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--spectral-type", type=str, default="rope_attn", choices=["rope_attn", "mamba3", "bilstm"])
     p.add_argument("--temporal-type", type=str, default="mamba3", choices=["rope_attn", "mamba3", "bilstm"])
     p.add_argument("--amp", type=str, default="auto", choices=["auto", "bf16", "fp16", "none"])
+    p.add_argument("--v3-loss", action="store_true", help="Enable all v3 auxiliary loss terms to verify finite gradients.")
     return p.parse_args()
 
 
@@ -72,7 +78,19 @@ def main() -> None:
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     print(f"Model Preset  : {args.preset} ({args.spectral_type} x {args.temporal_type}) | {n_params:.2f}M params")
 
-    criterion = SixStemLoss().to(device)
+    if args.v3_loss:
+        criterion = SixStemLoss(
+            mix_consistency_weight=0.2,
+            sdr_guard_weight=0.15,
+            sdr_margin_db=6.0,
+            complex_weight=0.1,
+            low_energy_over_weight=0.15,
+            stem_excess_mean_weight=0.2,
+            stem_excess_max_weight=0.2,
+            stem_mstft_target=1.25,
+        ).to(device)
+    else:
+        criterion = SixStemLoss().to(device)
     ema = ModelEMA(model, decay=0.999)
     optimizer = torch.optim.AdamW(model.configure_param_groups(weight_decay=1e-2), lr=3e-4)
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
@@ -112,8 +130,19 @@ def main() -> None:
     assert pred.shape == targets.shape, f"Unexpected shape {pred.shape}"
     assert torch.isfinite(loss), f"Non-finite loss: {loss}"
     assert torch.isfinite(grad_norm), f"Non-finite grad norm: {grad_norm}"
+    for k, v in parts.items():
+        assert torch.isfinite(torch.tensor(v)), f"Non-finite loss component {k}={v}"
 
-    sdrs = compute_sdr_per_stem(pred, targets)
+    with torch.no_grad():
+        sdrs = compute_sdr_per_stem(pred, targets)
+        chunk_rms = targets.detach().float().pow(2).mean(dim=(-2, -1)).sqrt()
+        mstft_vals = acceptance_mstft_parts(targets, pred)["mstft"]
+        mstfts = {}
+        for k, name in enumerate(STEM_NAMES):
+            valid = chunk_rms[:, k] >= 1e-4
+            mstfts[name] = round(float(mstft_vals[valid, k].mean().item()), 4) if bool(valid.any()) else None
+        acc_rep = acceptance_report(sdrs, mstfts)
+        sel_key = acceptance_selection_key(sdrs, mstfts)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         ckpt_path = Path(tmpdir) / "smoke.pt"
@@ -126,7 +155,10 @@ def main() -> None:
     print(f"Output shape  : {tuple(pred.shape)} -> {STEM_NAMES}")
     print(
         f"Loss          : {parts['loss']:.4f} "
-        f"(sdr={parts['sdr_loss']:.4f} dB, mstft={parts['mstft_loss']:.4f}, mix={parts['mix_loss']:.4f})"
+        f"(sdr={parts['sdr_loss']:.4f} dB, mstft={parts['mstft_loss']:.4f}, "
+        f"mix={parts['mix_loss']:.4f}, grd={parts['sdr_guard']:.3f}, "
+        f"cplx={parts['complex_loss']:.4f}, low={parts['low_energy_over']:.4f}, "
+        f"exc_max={parts['excess_max']:.4f})"
     )
     print(f"Grad norm     : {float(grad_norm):.4f}")
     print(f"Step time     : {elapsed:.2f}s (step 1 warmup/JIT: {warmup_elapsed:.2f}s)")
@@ -134,6 +166,7 @@ def main() -> None:
         peak_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
         print(f"Peak VRAM     : {peak_gb:.2f} GB")
     print(f"Dummy SDRs    : { {k: (round(v, 2) if v is not None else None) for k, v in sdrs.items()} }")
+    print(f"Dummy M-STFT  : {mstfts} | sel_key={sel_key} | passed={acc_rep['passed']}")
     print("Checkpoint    : save & reload OK")
     print("\nALL SMOKE CHECKS PASSED.")
 
