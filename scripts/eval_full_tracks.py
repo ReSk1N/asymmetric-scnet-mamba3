@@ -223,6 +223,7 @@ def main() -> None:
         temporal_type=saved_args.get("temporal_type", "mamba3"),
         num_layers=saved_args.get("num_layers"),
         dropout=0.0,
+        use_complex_mask=bool(saved_args.get("complex_mask", False)),
         grad_checkpoint=False,
     ).to(device)
 

@@ -37,13 +37,16 @@ from src.model import build_model
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Smoke-test AsymmetricSCNet6 forward/backward/checkpoint.")
-    p.add_argument("--preset", type=str, default="default", choices=["default", "small", "tiny"])
+    p.add_argument("--preset", type=str, default="default", choices=["large", "default", "small", "tiny"])
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--seconds", type=float, default=2.0)
     p.add_argument("--spectral-type", type=str, default="rope_attn", choices=["rope_attn", "mamba3", "bilstm"])
     p.add_argument("--temporal-type", type=str, default="mamba3", choices=["rope_attn", "mamba3", "bilstm"])
     p.add_argument("--amp", type=str, default="auto", choices=["auto", "bf16", "fp16", "none"])
-    p.add_argument("--v3-loss", action="store_true", help="Enable all v3 auxiliary loss terms to verify finite gradients.")
+    p.add_argument("--complex-mask", action="store_true", help="Enable gated complex ratio mask output head.")
+    p.add_argument("--grad-checkpoint", action="store_true", help="Enable activation checkpointing in BiMamba3Block.")
+    p.add_argument("--v3-loss", action="store_true", help="Enable v3 auxiliary loss terms to verify finite gradients.")
+    p.add_argument("--v4-loss", action="store_true", help="Enable full v4 acceptance-M-STFT + weak-stem loss terms.")
     return p.parse_args()
 
 
@@ -74,11 +77,32 @@ def main() -> None:
         preset=args.preset,
         spectral_type=args.spectral_type,
         temporal_type=args.temporal_type,
+        use_complex_mask=args.complex_mask,
+        grad_checkpoint=(True if args.grad_checkpoint else None),
     ).to(device)
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
-    print(f"Model Preset  : {args.preset} ({args.spectral_type} x {args.temporal_type}) | {n_params:.2f}M params")
+    print(
+        f"Model Preset  : {args.preset} ({args.spectral_type} x {args.temporal_type}, "
+        f"mask={'gated_crm' if args.complex_mask else 'direct_spec'}) | {n_params:.2f}M params"
+    )
 
-    if args.v3_loss:
+    if args.v4_loss:
+        criterion = SixStemLoss(
+            sdr_weight=0.1,
+            mstft_weight=0.3,
+            acc_mstft_weight=1.0,
+            acc_log_weight=1.0,
+            mix_consistency_weight=0.2,
+            sdr_guard_weight=0.2,
+            sdr_margin_db=6.5,
+            complex_weight=0.1,
+            low_energy_over_weight=0.5,
+            stem_excess_mean_weight=0.3,
+            stem_excess_max_weight=0.3,
+            stem_mstft_target=1.20,
+            stem_weights=(1.0, 1.0, 1.0, 1.5, 1.5, 2.0),
+        ).to(device)
+    elif args.v3_loss:
         criterion = SixStemLoss(
             mix_consistency_weight=0.2,
             sdr_guard_weight=0.15,
@@ -156,9 +180,9 @@ def main() -> None:
     print(
         f"Loss          : {parts['loss']:.4f} "
         f"(sdr={parts['sdr_loss']:.4f} dB, mstft={parts['mstft_loss']:.4f}, "
-        f"mix={parts['mix_loss']:.4f}, grd={parts['sdr_guard']:.3f}, "
-        f"cplx={parts['complex_loss']:.4f}, low={parts['low_energy_over']:.4f}, "
-        f"exc_max={parts['excess_max']:.4f})"
+        f"acc={parts['acc_mstft_loss']:.4f}, mix={parts['mix_loss']:.4f}, "
+        f"grd={parts['sdr_guard']:.3f}, cplx={parts['complex_loss']:.4f}, "
+        f"low={parts['low_energy_over']:.4f}, exc_max={parts['excess_max']:.4f})"
     )
     print(f"Grad norm     : {float(grad_norm):.4f}")
     print(f"Step time     : {elapsed:.2f}s (step 1 warmup/JIT: {warmup_elapsed:.2f}s)")

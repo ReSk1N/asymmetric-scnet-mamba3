@@ -47,6 +47,7 @@ class AsymmetricSCNet6(nn.Module):
         headdim: int = 64,
         dropout: float = 0.0,
         normalize_input: bool = True,
+        use_complex_mask: bool = False,
         grad_checkpoint: bool | None = None,
     ) -> None:
         super().__init__()
@@ -59,6 +60,7 @@ class AsymmetricSCNet6(nn.Module):
         self.hop_length = hop_length
         self.win_length = win_length
         self.normalize_input = normalize_input
+        self.use_complex_mask = bool(use_complex_mask)
 
         bottleneck_bins = list(self.BAND_BINS)
         for s0, s1, s2 in self.STAGE_STRIDES:
@@ -111,11 +113,32 @@ class AsymmetricSCNet6(nn.Module):
             ]
         )
 
-        self.out_head = nn.Sequential(
-            nn.GroupNorm(math.gcd(c1, 8), c1),
-            nn.GELU(),
-            nn.Conv2d(c1, num_stems * in_spec_ch, kernel_size=1),
-        )
+        if self.use_complex_mask:
+            # Gated complex ratio mask head: outputs (m_re, m_im, gate_logit) per stem & stereo channel
+            mask_out_ch = num_stems * audio_channels * 3
+            self.out_head = nn.Sequential(
+                nn.GroupNorm(math.gcd(c1, 8), c1),
+                nn.GELU(),
+                nn.Conv2d(c1, c1 * 2, kernel_size=1, bias=False),
+                nn.GroupNorm(math.gcd(c1 * 2, 8), c1 * 2),
+                nn.GELU(),
+                nn.Conv2d(c1 * 2, mask_out_ch, kernel_size=1),
+            )
+            # Initialize mask head near identity-safe mid-gate so early gradients are smooth
+            final_conv = self.out_head[-1]
+            assert isinstance(final_conv, nn.Conv2d) and final_conv.bias is not None
+            nn.init.zeros_(final_conv.bias)
+            with torch.no_grad():
+                bias_view = final_conv.bias.view(num_stems, audio_channels, 3)
+                bias_view[:, :, 0] = 0.15  # m_re ~ 0.30
+                bias_view[:, :, 1] = 0.0   # m_im ~ 0.0
+                bias_view[:, :, 2] = 0.0   # sigmoid(0) = 0.5
+        else:
+            self.out_head = nn.Sequential(
+                nn.GroupNorm(math.gcd(c1, 8), c1),
+                nn.GELU(),
+                nn.Conv2d(c1, num_stems * in_spec_ch, kernel_size=1),
+            )
 
     def _stft(self, wav: torch.Tensor) -> Tuple[torch.Tensor, int]:
         """Waveform [B, C_a, L] -> Real/Imag spectrogram [B, 2*C_a, 2048, T] (FP32-safe)."""
@@ -208,7 +231,28 @@ class AsymmetricSCNet6(nn.Module):
             bands = dec(bands, skip)
 
         full_feat = torch.cat(bands, dim=2)  # [B, C1, 2048, T]
-        spec_est = self.out_head(full_feat)  # [B, 24, 2048, T]
+        raw_out = self.out_head(full_feat)
+        if self.use_complex_mask:
+            bsz, _, f_bins, t_frames = raw_out.shape
+            with torch.amp.autocast(device_type=raw_out.device.type, enabled=False):
+                # raw_out: [B, K, C_a, 3, F, T] -> bounded CRM ([-2, 2]) + sigmoid silence gate
+                m = raw_out.float().view(bsz, self.num_stems, self.audio_channels, 3, f_bins, t_frames)
+                m_re = 2.0 * torch.tanh(m[:, :, :, 0])
+                m_im = 2.0 * torch.tanh(m[:, :, :, 1])
+                gate = torch.sigmoid(m[:, :, :, 2])
+
+                # spec_in: [B, 2*C_a, F, T] -> [B, 1, C_a, 2, F, T]
+                x_ri = spec_in.float().view(bsz, 1, self.audio_channels, 2, f_bins, t_frames)
+                x_re = x_ri[:, :, :, 0]
+                x_im = x_ri[:, :, :, 1]
+
+                y_re = gate * (m_re * x_re - m_im * x_im)
+                y_im = gate * (m_re * x_im + m_im * x_re)
+                spec_est = torch.stack((y_re, y_im), dim=3).reshape(
+                    bsz, self.num_stems * self.audio_channels * 2, f_bins, t_frames
+                )
+        else:
+            spec_est = raw_out  # [B, 24, 2048, T]
         stems = self._istft(spec_est, padded_len=padded_len, orig_len=orig_len)  # [B, 6, 2, L]
 
         if gain is not None:
@@ -239,6 +283,13 @@ class AsymmetricSCNet6(nn.Module):
 
 
 MODEL_PRESETS: Dict[str, Dict[str, Any]] = {
+    "large": {
+        "dims": (64, 128, 256),
+        "num_layers": 8,
+        "num_heads": 8,
+        "d_state": 64,
+        "headdim": 64,
+    },
     "default": {
         "dims": (64, 128, 192),
         "num_layers": 6,

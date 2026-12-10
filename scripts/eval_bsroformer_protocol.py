@@ -30,9 +30,12 @@ Example:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import gc
 import json
 import math
+import multiprocessing
+import os
 import sys
 import time
 from pathlib import Path
@@ -304,6 +307,36 @@ def diag_museval_sdr_sir_sar(
     )
 
 
+def _museval_worker(
+    task: Tuple[str, np.ndarray, np.ndarray, List[int], List[float], int, float],
+) -> Tuple[str, List[Dict[str, object]], Optional[str]]:
+    """Top-level worker for parallel CPU `museval` BSS Eval v4 scoring."""
+    tid, ref_np, est_np, active_src_indices, mr_list, sr, bss_win = task
+    n_act = len(active_src_indices)
+    sdr_v = np.full((n_act,), np.nan, dtype=np.float64)
+    sir_v = np.full((n_act,), np.nan, dtype=np.float64)
+    sar_v = np.full((n_act,), np.nan, dtype=np.float64)
+    err_msg: Optional[str] = None
+    try:
+        sdr_v, sir_v, sar_v = diag_museval_sdr_sir_sar(ref_np, est_np, sr, bss_win)
+    except Exception as exc:
+        err_msg = str(exc)
+
+    rows: List[Dict[str, object]] = []
+    for loc_i, src_i in enumerate(active_src_indices):
+        rows.append(
+            {
+                "track_id": tid,
+                "stem": BSR_STEMS[src_i],
+                "sdr_db": float(sdr_v[loc_i]),
+                "sir_db": float(sir_v[loc_i]),
+                "sar_db": float(sar_v[loc_i]),
+                "mrstft": float(mr_list[loc_i]),
+            }
+        )
+    return tid, rows, err_msg
+
+
 def _finite_median(values: List[float]) -> Optional[float]:
     arr = np.asarray([v for v in values if np.isfinite(v)], dtype=np.float64)
     return round(float(np.median(arr)), 4) if arr.size else None
@@ -323,6 +356,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-seconds", type=float, default=None, help="Optional excerpt length (e.g. 20.0 like run_acceptance.py).")
     p.add_argument("--prefer-active-stems", nargs="+", default=None, help="With --max-seconds, pick window maximizing these stems.")
     p.add_argument("--with-museval", action="store_true", help="Also run bs-roformer-sw_v2 evaluate_6stem.py museval BSS Eval v4 + 4-FFT MR-STFT.")
+    p.add_argument("--museval-workers", type=int, default=min(4, max(1, (os.cpu_count() or 2) // 2)), help="Parallel CPU workers for museval BSS Eval v4.")
     p.add_argument("--bss-window-seconds", type=float, default=1.0)
     p.add_argument("--output-json", type=str, default=None)
     return p.parse_args()
@@ -354,6 +388,7 @@ def main() -> None:
         temporal_type=saved_args.get("temporal_type", "mamba3"),
         num_layers=saved_args.get("num_layers"),
         dropout=0.0,
+        use_complex_mask=bool(saved_args.get("complex_mask", False)),
         grad_checkpoint=False,
     ).to(device)
 
@@ -383,102 +418,143 @@ def main() -> None:
     track_score_maps: List[Dict[str, Dict[str, object]]] = []
     per_track_rows: List[Dict[str, object]] = []
     diag_rows: List[Dict[str, object]] = []
+    n_museval_workers = max(1, int(args.museval_workers))
+    executor: Optional[concurrent.futures.ProcessPoolExecutor] = (
+        concurrent.futures.ProcessPoolExecutor(
+            max_workers=n_museval_workers,
+            mp_context=multiprocessing.get_context("spawn"),
+        )
+        if (args.with_museval and museval_available and n_museval_workers > 1)
+        else None
+    )
+    pending_futures: List[concurrent.futures.Future] = []
+
+    def _drain_one_future() -> None:
+        fut = pending_futures.pop(0)
+        done_tid, rows, err = fut.result()
+        if err:
+            print(f"  [warn] museval failed on {done_tid}: {err}", flush=True)
+        diag_rows.extend(rows)
 
     t0 = time.perf_counter()
-    for idx, meta in enumerate(tracks, start=1):
-        tid = meta["track_id"]
-        num_frames = int(meta["num_frames"])
-        refs_by_name: Dict[str, torch.Tensor] = {}
-        for stem in STEM_NAMES:
-            p = data_dir / tid / f"{stem}.{ext}"
-            if p.is_file():
-                audio, _ = sf.read(str(p), dtype="float32", always_2d=True)
-                arr = np.ascontiguousarray(audio.T[:2], dtype=np.float32)
-                if arr.shape[0] == 1:
-                    arr = np.repeat(arr, 2, axis=0)
-                refs_by_name[stem] = torch.from_numpy(arr[:, :num_frames])
-            else:
-                refs_by_name[stem] = torch.zeros((2, num_frames), dtype=torch.float32)
+    try:
+        for idx, meta in enumerate(tracks, start=1):
+            tid = meta["track_id"]
+            num_frames = int(meta["num_frames"])
+            refs_by_name: Dict[str, torch.Tensor] = {}
+            for stem in STEM_NAMES:
+                p = data_dir / tid / f"{stem}.{ext}"
+                if p.is_file():
+                    audio, _ = sf.read(str(p), dtype="float32", always_2d=True)
+                    arr = np.ascontiguousarray(audio.T[:2], dtype=np.float32)
+                    if arr.shape[0] == 1:
+                        arr = np.repeat(arr, 2, axis=0)
+                    refs_by_name[stem] = torch.from_numpy(arr[:, :num_frames])
+                else:
+                    refs_by_name[stem] = torch.zeros((2, num_frames), dtype=torch.float32)
 
-        win_meta: Dict[str, object] = {"start_sec": 0.0, "window_sec": num_frames / float(sr)}
-        if args.max_seconds is not None:
-            win_samples = min(num_frames, int(round(args.max_seconds * sr)))
-            if args.prefer_active_stems:
-                start, win_meta = find_active_window(
-                    refs_by_name, win_samples, prefer_stems=args.prefer_active_stems, sample_rate=sr
-                )
-            else:
-                start = 0
-                win_meta = {"start_sec": 0.0, "window_sec": win_samples / float(sr)}
-            refs_by_name = {s: w[:, start : start + win_samples] for s, w in refs_by_name.items()}
+            win_meta: Dict[str, object] = {"start_sec": 0.0, "window_sec": num_frames / float(sr)}
+            if args.max_seconds is not None:
+                win_samples = min(num_frames, int(round(args.max_seconds * sr)))
+                if args.prefer_active_stems:
+                    start, win_meta = find_active_window(
+                        refs_by_name, win_samples, prefer_stems=args.prefer_active_stems, sample_rate=sr
+                    )
+                else:
+                    start = 0
+                    win_meta = {"start_sec": 0.0, "window_sec": win_samples / float(sr)}
+                refs_by_name = {s: w[:, start : start + win_samples] for s, w in refs_by_name.items()}
 
-        target_stems = torch.stack([refs_by_name[s] for s in STEM_NAMES], dim=0)  # [6, 2, L]
-        mixture = target_stems.sum(dim=0)
+            target_stems = torch.stack([refs_by_name[s] for s in STEM_NAMES], dim=0)  # [6, 2, L]
+            mixture = target_stems.sum(dim=0)
 
-        pred_stems = separate_full_track(
-            model=model,
-            mixture=mixture,
-            chunk_samples=chunk_samples,
-            overlap=args.overlap,
-            batch_size=args.batch_size,
-            device=device,
-            use_amp=use_amp,
-            amp_dtype=amp_dtype,
-        )
-        out_stems = apply_postproc_modes(pred_stems, mixture)[args.mode]
-        est_by_name = {s: out_stems[k] for k, s in enumerate(STEM_NAMES)}
+            pred_stems = separate_full_track(
+                model=model,
+                mixture=mixture,
+                chunk_samples=chunk_samples,
+                overlap=args.overlap,
+                batch_size=args.batch_size,
+                device=device,
+                use_amp=use_amp,
+                amp_dtype=amp_dtype,
+            )
+            out_stems = apply_postproc_modes(pred_stems, mixture)[args.mode]
+            est_by_name = {s: out_stems[k] for k, s in enumerate(STEM_NAMES)}
 
-        scores = bsr_score_track(refs_by_name, est_by_name, device)
-        track_score_maps.append(scores)
-        per_track_rows.append({"track_id": tid, "artist": meta.get("artist"), "window": win_meta, "scores": scores})
+            scores = bsr_score_track(refs_by_name, est_by_name, device)
+            track_score_maps.append(scores)
+            per_track_rows.append({"track_id": tid, "artist": meta.get("artist"), "window": win_meta, "scores": scores})
 
-        if args.with_museval:
-            ref_bsr = torch.stack([refs_by_name[s] for s in BSR_STEMS], dim=0)
-            est_bsr = torch.stack([est_by_name[s] for s in BSR_STEMS], dim=0)
-            energies = ref_bsr.square().mean(dim=(1, 2))
-            active_mask = energies > 1e-10
-            active_idx = active_mask.nonzero(as_tuple=False).flatten()
-            if active_idx.numel() >= 2:
-                n_act = int(active_idx.numel())
-                sdr_v = np.full((n_act,), np.nan, dtype=np.float64)
-                sir_v = np.full((n_act,), np.nan, dtype=np.float64)
-                sar_v = np.full((n_act,), np.nan, dtype=np.float64)
-                if museval_available:
-                    try:
-                        sdr_v, sir_v, sar_v = diag_museval_sdr_sir_sar(
+            if args.with_museval:
+                ref_bsr = torch.stack([refs_by_name[s] for s in BSR_STEMS], dim=0)
+                est_bsr = torch.stack([est_by_name[s] for s in BSR_STEMS], dim=0)
+                energies = ref_bsr.square().mean(dim=(1, 2))
+                active_mask = energies > 1e-10
+                active_idx = active_mask.nonzero(as_tuple=False).flatten()
+                if active_idx.numel() >= 2:
+                    mr_v = diag_mrstft_distance(ref_bsr[active_mask], est_bsr[active_mask], device)
+                    active_list = active_idx.tolist()
+                    mr_list = [float(v) for v in mr_v.tolist()]
+                    if executor is not None:
+                        task = (
+                            tid,
                             ref_bsr[active_mask].numpy(),
                             est_bsr[active_mask].numpy(),
+                            active_list,
+                            mr_list,
                             sr,
                             args.bss_window_seconds,
                         )
-                    except Exception as exc:
-                        print(f"  [warn] museval failed on {tid}: {exc}", flush=True)
-                mr_v = diag_mrstft_distance(ref_bsr[active_mask], est_bsr[active_mask], device)
-                for loc_i, src_i in enumerate(active_idx.tolist()):
-                    diag_rows.append(
-                        {
-                            "track_id": tid,
-                            "stem": BSR_STEMS[src_i],
-                            "sdr_db": float(sdr_v[loc_i]),
-                            "sir_db": float(sir_v[loc_i]),
-                            "sar_db": float(sar_v[loc_i]),
-                            "mrstft": float(mr_v[loc_i]),
-                        }
-                    )
+                        pending_futures.append(executor.submit(_museval_worker, task))
+                        while len(pending_futures) >= n_museval_workers:
+                            _drain_one_future()
+                    elif museval_available:
+                        _, rows, err = _museval_worker(
+                            (
+                                tid,
+                                ref_bsr[active_mask].numpy(),
+                                est_bsr[active_mask].numpy(),
+                                active_list,
+                                mr_list,
+                                sr,
+                                args.bss_window_seconds,
+                            )
+                        )
+                        if err:
+                            print(f"  [warn] museval failed on {tid}: {err}", flush=True)
+                        diag_rows.extend(rows)
+                    else:
+                        for loc_i, src_i in enumerate(active_list):
+                            diag_rows.append(
+                                {
+                                    "track_id": tid,
+                                    "stem": BSR_STEMS[src_i],
+                                    "sdr_db": float("nan"),
+                                    "sir_db": float("nan"),
+                                    "sar_db": float("nan"),
+                                    "mrstft": mr_list[loc_i],
+                                }
+                            )
 
-        act_sdrs = [float(scores[s]["sdr"]) for s in BSR_STEMS if scores[s]["sdr"] is not None]
-        act_mstfts = [float(scores[s]["mstft"]) for s in BSR_STEMS if scores[s]["mstft"] is not None]
-        print(
-            f"  [{idx:02d}/{len(tracks):02d}] {tid} | active={len(act_sdrs)} "
-            f"| mean_sdr={sum(act_sdrs) / max(1, len(act_sdrs)):.3f} dB "
-            f"| mean_mstft={sum(act_mstfts) / max(1, len(act_mstfts)):.4f} "
-            f"| other_sdr={scores['other']['sdr']} other_mstft={scores['other']['mstft']}",
-            flush=True,
-        )
-        del target_stems, mixture, pred_stems, out_stems
-        gc.collect()
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+            act_sdrs = [float(scores[s]["sdr"]) for s in BSR_STEMS if scores[s]["sdr"] is not None]
+            act_mstfts = [float(scores[s]["mstft"]) for s in BSR_STEMS if scores[s]["mstft"] is not None]
+            print(
+                f"  [{idx:02d}/{len(tracks):02d}] {tid} | active={len(act_sdrs)} "
+                f"| mean_sdr={sum(act_sdrs) / max(1, len(act_sdrs)):.3f} dB "
+                f"| mean_mstft={sum(act_mstfts) / max(1, len(act_mstfts)):.4f} "
+                f"| other_sdr={scores['other']['sdr']} other_mstft={scores['other']['mstft']}",
+                flush=True,
+            )
+            del target_stems, mixture, pred_stems, out_stems
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+        while pending_futures:
+            _drain_one_future()
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
 
     per_stem = bsr_aggregate_scores(track_score_maps)
     acc = bsr_acceptance(per_stem)

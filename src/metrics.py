@@ -76,8 +76,8 @@ def acceptance_mstft_parts(
         r = torch.sqrt(r_c.real.square() + r_c.imag.square() + 1e-16).clamp_min(mag_floor)
         e = torch.sqrt(e_c.real.square() + e_c.imag.square() + 1e-16).clamp_min(mag_floor)
         sc_list.append(
-            torch.linalg.vector_norm(e - r, dim=(-2, -1))
-            / torch.linalg.vector_norm(r, dim=(-2, -1)).clamp_min(mag_floor)
+            torch.sqrt((e - r).square().sum(dim=(-2, -1)) + 1e-16)
+            / torch.sqrt(r.square().sum(dim=(-2, -1)) + 1e-16).clamp_min(mag_floor)
         )
         log_list.append((r.log() - e.log()).abs().mean(dim=(-2, -1)))
 

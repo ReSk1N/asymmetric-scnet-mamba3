@@ -48,9 +48,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--segment-seconds", type=float, default=6.0, help="Audio chunk length in seconds.")
     p.add_argument("--samples-per-epoch", type=int, default=384, help="Training chunks per epoch (default: 2x 192 tracks).")
     p.add_argument("--val-samples", type=int, default=96, help="Validation chunks (default: 4x 24 val tracks).")
-    p.add_argument("--no-donor-aug", action="store_true", help="Disable missing guitar/piano donor remix.")
-    p.add_argument("--donor-prob", type=float, default=0.85, help="Probability of injecting donor G/P when silent.")
+    p.add_argument("--no-donor-aug", action="store_true", help="Disable missing-stem donor remix.")
+    p.add_argument("--donor-stems", type=str, default="guitar,piano", help="Comma-separated stems eligible for missing-stem donor injection (e.g. guitar,piano,other).")
+    p.add_argument("--donor-prob", type=float, default=0.85, help="Probability of injecting donor stem when silent.")
+    p.add_argument("--other-donor-prob", type=float, default=None, help="Optional override donor probability for 'other' stem.")
     p.add_argument("--remix-prob", type=float, default=0.25, help="Probability of cross-track stem remixing.")
+    p.add_argument("--full-remix-prob", type=float, default=0.0, help="Probability of full 6-stem combinatorial remix across independent songs.")
     p.add_argument("--pitch-speed-prob", type=float, default=0.0, help="Probability of coupled +-semitones/speed resampling.")
     p.add_argument("--max-semitones", type=float, default=2.0, help="Max +-semitone shift for pitch/speed resampling.")
     p.add_argument("--weak-stem-prob", type=float, default=0.0, help="Probability of sampling an audited active weak-stem (other/guitar/piano) window.")
@@ -58,11 +61,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-workers", type=int, default=None, help="DataLoader workers (auto-tuned if omitted).")
 
     # Model
-    p.add_argument("--preset", type=str, default="default", choices=["default", "small", "tiny"])
+    p.add_argument("--preset", type=str, default="default", choices=["large", "default", "small", "tiny"])
     p.add_argument("--spectral-type", type=str, default="rope_attn", choices=["rope_attn", "mamba3", "bilstm"])
     p.add_argument("--temporal-type", type=str, default="mamba3", choices=["rope_attn", "mamba3", "bilstm"])
     p.add_argument("--num-layers", type=int, default=None)
     p.add_argument("--dropout", type=float, default=0.0)
+    p.add_argument("--complex-mask", action="store_true", help="Use gated complex ratio mask output head (recommended for <1.3 M-STFT).")
     p.add_argument("--grad-checkpoint", action="store_true", help="Force activation checkpointing in BiMamba3Block.")
 
     # Optimization & EMA
@@ -81,6 +85,8 @@ def parse_args() -> argparse.Namespace:
     # Loss weights
     p.add_argument("--sdr-weight", type=float, default=0.1, help="Weight on negative MDX-2021 SDR loss (dB).")
     p.add_argument("--mstft-weight", type=float, default=1.0, help="Weight on auraloss 0.4.0 default M-STFT loss.")
+    p.add_argument("--acc-mstft-weight", type=float, default=0.0, help="Weight on direct bs-roformer-sw_v2 acceptance M-STFT loss.")
+    p.add_argument("--acc-log-weight", type=float, default=1.0, help="Weight on log_magnitude inside acceptance M-STFT loss.")
     p.add_argument("--mix-weight", type=float, default=0.0, help="Optional weight on soft mixture consistency loss.")
     p.add_argument("--sdr-guard-weight", type=float, default=0.0, help="Weight on weak-stem dB hinge guard ReLU(margin - SDR).")
     p.add_argument("--sdr-margin-db", type=float, default=6.0, help="Target SDR margin (dB) for sdr_guard.")
@@ -88,6 +94,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--low-energy-weight", type=float, default=0.0, help="Weight on quiet-bin log over-prediction penalty.")
     p.add_argument("--stem-excess-weight", type=float, default=0.0, help="Weight on mean & worst-stem M-STFT excess penalty.")
     p.add_argument("--stem-mstft-target", type=float, default=1.25, help="Per-stem M-STFT target for stem excess penalty.")
+    p.add_argument("--stem-weights", type=str, default="1.0,1.0,1.0,1.4,1.4,1.0", help="6 comma-separated stem loss weights in V,D,B,G,P,O order.")
 
     # Checkpointing & logging
     p.add_argument("--checkpoint-dir", type=str, default="checkpoints")
@@ -157,6 +164,7 @@ def train_one_epoch(
         "loss": 0.0,
         "sdr_loss": 0.0,
         "mstft_loss": 0.0,
+        "acc_mstft_loss": 0.0,
         "mix_loss": 0.0,
         "sdr_guard": 0.0,
         "complex_loss": 0.0,
@@ -207,6 +215,8 @@ def train_one_epoch(
         if step % log_every == 0 or step == len(loader):
             dt = time.perf_counter() - t0
             extras: List[str] = []
+            if criterion.acc_mstft_weight > 0.0:
+                extras.append(f"acc={totals['acc_mstft_loss'] / n_batches:.4f}")
             if criterion.mix_consistency_weight > 0.0:
                 extras.append(f"mix={totals['mix_loss'] / n_batches:.4f}")
             if criterion.sdr_guard_weight > 0.0:
@@ -373,6 +383,7 @@ def main() -> None:
             seed=args.seed + 10000,
         )
     else:
+        donor_stems = tuple(s.strip() for s in args.donor_stems.split(",") if s.strip())
         train_ds = PrepackedSixStemDataset(
             data_dir=args.data_dir,
             split="train",
@@ -380,8 +391,11 @@ def main() -> None:
             samples_per_epoch=args.samples_per_epoch,
             augment=True,
             augment_missing_gp=(not args.no_donor_aug),
+            donor_stems=donor_stems,
             donor_prob=args.donor_prob,
+            other_donor_prob=args.other_donor_prob,
             cross_track_remix_prob=args.remix_prob,
+            full_remix_prob=args.full_remix_prob,
             pitch_speed_prob=args.pitch_speed_prob,
             max_semitones=args.max_semitones,
             weak_stem_prob=args.weak_stem_prob,
@@ -431,19 +445,27 @@ def main() -> None:
         temporal_type=args.temporal_type,
         num_layers=args.num_layers,
         dropout=args.dropout,
+        use_complex_mask=args.complex_mask,
         grad_checkpoint=grad_ckpt,
     ).to(device)
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
 
     ema = ModelEMA(model, decay=args.ema_decay) if args.ema_decay > 0.0 else None
     print(
-        f"Model: AsymmetricSCNet6 ({args.preset}, {args.spectral_type} x {args.temporal_type}) | "
+        f"Model: AsymmetricSCNet6 ({args.preset}, {args.spectral_type} x {args.temporal_type}, "
+        f"mask={'gated_crm' if args.complex_mask else 'direct_spec'}) | "
         f"{n_params:.2f}M params | EMA={'on (' + str(args.ema_decay) + ')' if ema else 'off'}"
     )
+
+    stem_weights = tuple(float(x.strip()) for x in args.stem_weights.split(",") if x.strip())
+    if len(stem_weights) != len(STEM_NAMES):
+        raise ValueError(f"--stem-weights must have {len(STEM_NAMES)} values, got {stem_weights}")
 
     criterion = SixStemLoss(
         sdr_weight=args.sdr_weight,
         mstft_weight=args.mstft_weight,
+        acc_mstft_weight=args.acc_mstft_weight,
+        acc_log_weight=args.acc_log_weight,
         mix_consistency_weight=args.mix_weight,
         sdr_guard_weight=args.sdr_guard_weight,
         sdr_margin_db=args.sdr_margin_db,
@@ -452,6 +474,7 @@ def main() -> None:
         stem_excess_mean_weight=args.stem_excess_weight,
         stem_excess_max_weight=args.stem_excess_weight,
         stem_mstft_target=args.stem_mstft_target,
+        stem_weights=stem_weights,
     ).to(device)
     optimizer = torch.optim.AdamW(model.configure_param_groups(weight_decay=args.weight_decay), lr=args.lr)
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))

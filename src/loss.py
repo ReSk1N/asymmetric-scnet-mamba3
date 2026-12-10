@@ -41,6 +41,7 @@ from .metrics import (
     ACCEPTANCE_HOP_SIZES,
     ACTIVE_MS_THRESHOLD,
     MDX2021_EPS,
+    acceptance_mstft_parts,
     mdx2021_sdr,
 )
 
@@ -52,6 +53,8 @@ class SixStemLoss(nn.Module):
         self,
         sdr_weight: float = 0.1,
         mstft_weight: float = 1.0,
+        acc_mstft_weight: float = 0.0,
+        acc_log_weight: float = 1.0,
         mix_consistency_weight: float = 0.0,
         sdr_guard_weight: float = 0.0,
         sdr_margin_db: float = 6.0,
@@ -67,14 +70,16 @@ class SixStemLoss(nn.Module):
         eps: float = MDX2021_EPS,
     ) -> None:
         super().__init__()
-        if _AuralossMRSTFT is None:
+        if mstft_weight > 0.0 and _AuralossMRSTFT is None:
             raise ImportError(
-                "auraloss==0.4.0 is required for SixStemLoss. "
+                "auraloss==0.4.0 is required when mstft_weight > 0. "
                 "Install it with: pip install auraloss==0.4.0"
             ) from _AURALOSS_IMPORT_ERROR
 
         self.sdr_weight = float(sdr_weight)
         self.mstft_weight = float(mstft_weight)
+        self.acc_mstft_weight = float(acc_mstft_weight)
+        self.acc_log_weight = float(acc_log_weight)
         self.mix_consistency_weight = float(mix_consistency_weight)
         self.sdr_guard_weight = float(sdr_guard_weight)
         self.sdr_margin_db = float(sdr_margin_db)
@@ -89,7 +94,7 @@ class SixStemLoss(nn.Module):
         self.eps = float(eps)
 
         # Official auraloss 0.4.0 default MultiResolutionSTFTLoss (Parallel WaveGAN, ICASSP 2020)
-        self.mstft = _AuralossMRSTFT()
+        self.mstft = _AuralossMRSTFT() if _AuralossMRSTFT is not None else None
         self.register_buffer("stem_weights", torch.tensor(stem_weights, dtype=torch.float32), persistent=False)
         for size in ACCEPTANCE_FFT_SIZES:
             self.register_buffer(f"aux_win_{size}", torch.hann_window(size), persistent=False)
@@ -142,37 +147,55 @@ class SixStemLoss(nn.Module):
         pred: torch.Tensor,
         target: torch.Tensor,
         is_active: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Per-sample `auraloss` M-STFT aggregated via per-stem macro-mean + excess penalties."""
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute (auraloss_mstft, acceptance_mstft, excess_mean, excess_max) on active stems."""
         bsz, n_stems = pred.shape[0], pred.shape[1]
         zero = pred.sum() * 0.0
         if not bool(is_active.any()):
-            return zero, zero, zero
+            return zero, zero, zero, zero
 
-        # Compute per-(b, k) auraloss M-STFT in row-major order and scatter out-of-place into [B, K]
-        active_vals = [
-            self.mstft(pred[b : b + 1, k], target[b : b + 1, k])
-            for b in range(bsz)
-            for k in range(n_stems)
-            if bool(is_active[b, k])
-        ]
-        mstft_grid = pred.new_zeros((bsz, n_stems)).masked_scatter(
-            is_active, torch.stack(active_vals)
-        )
+        need_excess = self.stem_excess_mean_weight > 0.0 or self.stem_excess_max_weight > 0.0
+        mstft_loss = zero
+        mstft_grid: torch.Tensor | None = None
 
-        mstft_loss = self._macro_mean(mstft_grid, is_active, use_stem_weights=True)
+        if self.mstft_weight > 0.0 or (need_excess and self.acc_mstft_weight <= 0.0):
+            assert self.mstft is not None
+            active_vals = [
+                self.mstft(pred[b : b + 1, k], target[b : b + 1, k])
+                for b in range(bsz)
+                for k in range(n_stems)
+                if bool(is_active[b, k])
+            ]
+            mstft_grid = pred.new_zeros((bsz, n_stems)).masked_scatter(
+                is_active, torch.stack(active_vals)
+            )
+            mstft_loss = self._macro_mean(mstft_grid, is_active, use_stem_weights=True)
 
-        if self.stem_excess_mean_weight > 0.0 or self.stem_excess_max_weight > 0.0:
+        acc_mstft_loss = zero
+        acc_grid: torch.Tensor | None = None
+        if self.acc_mstft_weight > 0.0:
+            parts = acceptance_mstft_parts(target[is_active], pred[is_active])
+            acc_weighted = parts["spectral_convergence"] + self.acc_log_weight * parts["log_magnitude"]
+            acc_grid = pred.new_zeros((bsz, n_stems)).masked_scatter(is_active, acc_weighted)
+            acc_mstft_loss = self._macro_mean(acc_grid, is_active, use_stem_weights=True)
+            # Track true unweighted acceptance M-STFT (`sc + logmag`) for the exact <1.3 excess bar
+            acc_raw_grid = pred.new_zeros((bsz, n_stems)).masked_scatter(is_active, parts["mstft"])
+        else:
+            acc_raw_grid = None
+
+        if need_excess:
+            excess_source = acc_raw_grid if acc_raw_grid is not None else mstft_grid
+            assert excess_source is not None
             counts = is_active.sum(dim=0)
             present = counts > 0
-            per_stem = (mstft_grid * is_active.float()).sum(dim=0) / counts.clamp_min(1).float()
+            per_stem = (excess_source * is_active.float()).sum(dim=0) / counts.clamp_min(1).float()
             excess = F.relu(per_stem[present] / self.stem_mstft_target - 1.0)
             excess_mean = excess.mean()
             excess_max = excess.amax()
         else:
             excess_mean, excess_max = zero, zero
 
-        return mstft_loss, excess_mean, excess_max
+        return mstft_loss, acc_mstft_loss, excess_mean, excess_max
 
     def _complex_and_low_energy(
         self,
@@ -239,7 +262,10 @@ class SixStemLoss(nn.Module):
         for b in range(mix_pred.shape[0]):
             if float(mix_ms[b].item()) <= self.active_ms_threshold:
                 continue
-            stft_total = stft_total + self.mstft(mix_pred[b : b + 1], mix_true[b : b + 1])
+            if self.mstft is not None:
+                stft_total = stft_total + self.mstft(mix_pred[b : b + 1], mix_true[b : b + 1])
+            else:
+                stft_total = stft_total + acceptance_mstft_parts(mix_true[b : b + 1], mix_pred[b : b + 1])["mstft"].mean()
             n_active += 1
         stft_term = stft_total / float(n_active) if n_active > 0 else pred.new_tensor(0.0)
         return stft_term + 10.0 * wave_l1
@@ -259,7 +285,7 @@ class SixStemLoss(nn.Module):
             is_active = ref_ms > self.active_ms_threshold
 
             sdr_loss, sdr_guard = self._sdr_and_guard(pred, target, is_active)
-            mstft_loss, excess_mean, excess_max = self._mstft_and_excess(pred, target, is_active)
+            mstft_loss, acc_mstft_loss, excess_mean, excess_max = self._mstft_and_excess(pred, target, is_active)
             complex_loss, low_energy_over = self._complex_and_low_energy(pred, target, is_active)
 
             if self.mix_consistency_weight > 0.0:
@@ -270,6 +296,7 @@ class SixStemLoss(nn.Module):
             total = (
                 self.sdr_weight * sdr_loss
                 + self.mstft_weight * mstft_loss
+                + self.acc_mstft_weight * acc_mstft_loss
                 + self.mix_consistency_weight * mix_loss
                 + self.sdr_guard_weight * sdr_guard
                 + self.complex_weight * complex_loss
@@ -283,6 +310,7 @@ class SixStemLoss(nn.Module):
                 "loss": float(total.detach().item()),
                 "sdr_loss": float(sdr_loss.detach().item()),
                 "mstft_loss": float(mstft_loss.detach().item()),
+                "acc_mstft_loss": float(acc_mstft_loss.detach().item()),
                 "mix_loss": float(mix_loss.detach().item()),
                 "sdr_guard": float(sdr_guard.detach().item()),
                 "complex_loss": float(complex_loss.detach().item()),

@@ -112,8 +112,11 @@ class PrepackedSixStemDataset(Dataset):
         samples_per_epoch: Optional[int] = None,
         augment: bool = True,
         augment_missing_gp: bool = True,
+        donor_stems: Tuple[str, ...] = AUGMENTABLE_STEMS,
         donor_prob: float = 0.85,
+        other_donor_prob: Optional[float] = None,
         cross_track_remix_prob: float = 0.25,
+        full_remix_prob: float = 0.0,
         pitch_speed_prob: float = 0.0,
         max_semitones: float = 2.0,
         weak_stem_prob: float = 0.0,
@@ -142,8 +145,11 @@ class PrepackedSixStemDataset(Dataset):
         self.is_train = split == "train"
         self.augment = bool(augment and self.is_train)
         self.augment_missing_gp = bool(augment_missing_gp and self.is_train)
+        self.donor_stems = tuple(s for s in donor_stems if s in STEM_NAMES)
         self.donor_prob = float(donor_prob)
+        self.other_donor_prob = float(donor_prob if other_donor_prob is None else other_donor_prob)
         self.cross_track_remix_prob = float(cross_track_remix_prob) if self.is_train else 0.0
+        self.full_remix_prob = float(full_remix_prob) if self.is_train else 0.0
         self.pitch_speed_prob = float(pitch_speed_prob) if self.is_train else 0.0
         self.max_semitones = float(max_semitones)
         self.weak_stem_prob = float(weak_stem_prob) if self.is_train else 0.0
@@ -395,6 +401,57 @@ class PrepackedSixStemDataset(Dataset):
 
         return _fade_edges(scaled, self.donor_fade_samples)
 
+    def _sample_full_combinatorial_remix(
+        self,
+        rng: np.random.Generator,
+        num_frames: int,
+    ) -> Dict[str, np.ndarray]:
+        """Synthesize a 6-stem mixture by sampling each stem independently from different tracks."""
+        stems: Dict[str, np.ndarray] = {
+            s: np.zeros((2, num_frames), dtype=np.float32) for s in STEM_NAMES
+        }
+        anchor_rms = float(rng.uniform(0.05, 0.12))
+        include_probs = {
+            "vocals": 0.90,
+            "drums": 0.92,
+            "bass": 0.92,
+            "guitar": 0.80,
+            "piano": 0.78,
+            "other": 0.82,
+        }
+        active_count = 0
+        for stem in STEM_NAMES:
+            if rng.random() > include_probs[stem]:
+                continue
+            seg = self._sample_active_donor_stem(
+                stem=stem,
+                exclude_track_idx=-1,
+                ref_mix_rms=anchor_rms,
+                rng=rng,
+                num_frames=num_frames,
+            )
+            if seg is not None:
+                stems[stem] = seg
+                active_count += 1
+        # Ensure at least 2 active stems in the combinatorial remix
+        if active_count < 2:
+            for stem in ("drums", "bass", "other"):
+                if _rms(stems[stem]) >= self.min_stem_rms:
+                    continue
+                seg = self._sample_active_donor_stem(
+                    stem=stem,
+                    exclude_track_idx=-1,
+                    ref_mix_rms=anchor_rms,
+                    rng=rng,
+                    num_frames=num_frames,
+                )
+                if seg is not None:
+                    stems[stem] = seg
+                    active_count += 1
+                if active_count >= 2:
+                    break
+        return stems
+
     def __getitem__(self, index: int) -> Tuple[torch.Tensor, torch.Tensor]:
         rng = (
             np.random.default_rng()
@@ -410,19 +467,25 @@ class PrepackedSixStemDataset(Dataset):
         src_frames = int(round(self.segment_samples * down / float(up)))
 
         focus_stem: Optional[str] = None
-        if self.weak_stem_prob > 0.0 and rng.random() < self.weak_stem_prob:
+        is_full_remix = False
+        if self.full_remix_prob > 0.0 and rng.random() < self.full_remix_prob:
+            track_idx = -1
+            stems = self._sample_full_combinatorial_remix(rng, num_frames=src_frames)
+            is_full_remix = True
+        elif self.weak_stem_prob > 0.0 and rng.random() < self.weak_stem_prob:
             track_idx, focus_stem, stems = self._sample_weak_stem_chunk(rng, num_frames=src_frames)
         else:
             track_idx = int(rng.integers(0, len(self.tracks))) if self.is_train else (index % len(self.tracks))
             stems = self._sample_active_track_chunk(track_idx, rng, index, num_frames=src_frames)
         mix_rms = _rms(sum(stems.values()))
 
-        # 1. Training-only missing guitar / piano active donor injection (NEVER injects 'other')
-        if self.augment_missing_gp:
-            for stem in AUGMENTABLE_STEMS:
+        # 1. Training-only missing-stem active donor injection (guitar/piano, and optionally 'other')
+        if self.augment_missing_gp and (not is_full_remix):
+            for stem in self.donor_stems:
                 if _rms(stems[stem]) >= self.min_stem_rms:
                     continue
-                if rng.random() > self.donor_prob:
+                prob = self.other_donor_prob if stem == "other" else self.donor_prob
+                if rng.random() > prob:
                     continue
                 donor_seg = self._sample_active_donor_stem(
                     stem, track_idx, mix_rms, rng, num_frames=src_frames
@@ -432,7 +495,7 @@ class PrepackedSixStemDataset(Dataset):
 
         # 2. Optional cross-track stem remixing (only swaps stems ALREADY active in this chunk,
         #    and preserves `focus_stem` when weak-stem oversampling selected this chunk)
-        if self.cross_track_remix_prob > 0.0 and rng.random() < self.cross_track_remix_prob:
+        if (not is_full_remix) and self.cross_track_remix_prob > 0.0 and rng.random() < self.cross_track_remix_prob:
             active_in_chunk = [
                 s for s in STEM_NAMES if s != focus_stem and _rms(stems[s]) >= self.min_stem_rms
             ]
