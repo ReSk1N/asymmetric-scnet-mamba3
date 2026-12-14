@@ -28,6 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import soundfile as sf
 import torch
+import torch.nn.functional as F
 
 try:
     from auraloss.freq import MultiResolutionSTFTLoss as _AuralossMRSTFT
@@ -58,6 +59,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--split", type=str, default="test", choices=["val", "test", "train"])
     p.add_argument("--chunk-seconds", type=float, default=6.0, help="Overlap-add window duration.")
     p.add_argument("--overlap", type=float, default=0.5, help="Fractional overlap in [0.1, 0.9).")
+    p.add_argument("--tta", type=int, default=0, choices=[0, 1, 2, 3, 4], help="Test-time augmentation passes (0/1=off, 2=+LR swap, 3=+polarity, 4=+0.25s shift).")
     p.add_argument("--batch-size", type=int, default=4, help="Chunks processed simultaneously per forward call.")
     p.add_argument("--no-ema", action="store_true", help="Use raw model weights instead of EMA weights.")
     p.add_argument("--max-tracks", type=int, default=None)
@@ -108,6 +110,51 @@ def separate_full_track(
             weight_acc[:, :, s : s + chunk_samples] += win[None, None, :]
 
     return acc / weight_acc.clamp(min=1e-6)
+
+
+@torch.no_grad()
+def separate_full_track_tta(
+    model: torch.nn.Module,
+    mixture: torch.Tensor,
+    chunk_samples: int,
+    overlap: float,
+    batch_size: int,
+    device: torch.device,
+    use_amp: bool,
+    amp_dtype: torch.dtype,
+    tta: int = 0,
+    sample_rate: int = SAMPLE_RATE,
+) -> torch.Tensor:
+    """Overlap-add separation with optional Test-Time Augmentation (L/R swap, polarity, time shift)."""
+    n_passes = max(1, int(tta))
+    out = separate_full_track(
+        model, mixture, chunk_samples, overlap, batch_size, device, use_amp, amp_dtype
+    )
+    if n_passes == 1:
+        return out
+
+    acc = out.clone()
+    if n_passes >= 2:
+        mix_lr = mixture[[1, 0], :]
+        out_lr = separate_full_track(
+            model, mix_lr, chunk_samples, overlap, batch_size, device, use_amp, amp_dtype
+        )
+        acc += out_lr[:, [1, 0], :]
+    if n_passes >= 3:
+        out_neg = separate_full_track(
+            model, -mixture, chunk_samples, overlap, batch_size, device, use_amp, amp_dtype
+        )
+        acc += -out_neg
+    if n_passes >= 4:
+        shift = max(1, int(round(0.25 * sample_rate)))
+        orig_len = mixture.shape[-1]
+        mix_sh = F.pad(mixture, (shift, 0))
+        out_sh = separate_full_track(
+            model, mix_sh, chunk_samples, overlap, batch_size, device, use_amp, amp_dtype
+        )
+        acc += out_sh[..., shift : shift + orig_len]
+
+    return acc / float(n_passes)
 
 
 POSTPROC_MODES = ("direct", "residual_other", "equal_proj")
@@ -280,7 +327,7 @@ def main() -> None:
         target_stems = torch.stack(refs, dim=0)  # [6, 2, L]
         mixture = target_stems.sum(dim=0)  # [2, L]
 
-        pred_stems = separate_full_track(
+        pred_stems = separate_full_track_tta(
             model=model,
             mixture=mixture,
             chunk_samples=chunk_samples,
@@ -289,6 +336,8 @@ def main() -> None:
             device=device,
             use_amp=use_amp,
             amp_dtype=amp_dtype,
+            tta=args.tta,
+            sample_rate=sr,
         )
 
         ref_ms = target_stems.pow(2).mean(dim=(-2, -1))

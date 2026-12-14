@@ -56,6 +56,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--full-remix-prob", type=float, default=0.0, help="Probability of full 6-stem combinatorial remix across independent songs.")
     p.add_argument("--pitch-speed-prob", type=float, default=0.0, help="Probability of coupled +-semitones/speed resampling.")
     p.add_argument("--max-semitones", type=float, default=2.0, help="Max +-semitone shift for pitch/speed resampling.")
+    p.add_argument("--eq-prob", type=float, default=0.0, help="Probability of random per-stem tonal EQ tilt augmentation.")
+    p.add_argument("--eq-max-db", type=float, default=4.0, help="Max +-dB tonal EQ tilt for --eq-prob.")
     p.add_argument("--weak-stem-prob", type=float, default=0.0, help="Probability of sampling an audited active weak-stem (other/guitar/piano) window.")
     p.add_argument("--no-reject-silent", action="store_true", help="Disable active-segment silence rejection.")
     p.add_argument("--num-workers", type=int, default=None, help="DataLoader workers (auto-tuned if omitted).")
@@ -100,6 +102,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--checkpoint-dir", type=str, default="checkpoints")
     p.add_argument("--resume", action="store_true", help="Resume from <checkpoint-dir>/latest.pt if present.")
     p.add_argument("--init-checkpoint", type=str, default=None, help="Warm-start weights from a prior checkpoint (ignored if --resume loads latest.pt).")
+    p.add_argument("--swa-last", type=int, default=0, help="Average EMA weights across the last N epochs and save swa_last<N>.pt.")
     p.add_argument("--log-every", type=int, default=10)
     return p.parse_args()
 
@@ -398,6 +401,8 @@ def main() -> None:
             full_remix_prob=args.full_remix_prob,
             pitch_speed_prob=args.pitch_speed_prob,
             max_semitones=args.max_semitones,
+            eq_prob=args.eq_prob,
+            eq_max_db=args.eq_max_db,
             weak_stem_prob=args.weak_stem_prob,
             reject_silent=(not args.no_reject_silent),
             seed=args.seed,
@@ -496,6 +501,8 @@ def main() -> None:
     best_val_loss = float("inf")
     best_val_sdr = float("-inf")
     best_selection_key: Tuple[int, float, float, float] = (0, -1e30, -1e30, -1e30)
+    swa_accum: Optional[Dict[str, torch.Tensor]] = None
+    swa_count = 0
 
     if args.resume and latest_path.is_file():
         ckpt = torch.load(latest_path, map_location=device, weights_only=False)
@@ -644,6 +651,41 @@ def main() -> None:
             )
         if is_best_loss:
             torch.save(state, best_loss_path)
+
+        if args.swa_last > 0 and epoch >= (args.epochs - args.swa_last):
+            src_sd = eval_target.state_dict()
+            if swa_accum is None:
+                swa_accum = {
+                    k: (v.detach().cpu().float().clone() if v.is_floating_point() else v.detach().cpu().clone())
+                    for k, v in src_sd.items()
+                }
+            else:
+                for k, v in src_sd.items():
+                    if v.is_floating_point():
+                        swa_accum[k] += v.detach().cpu().float()
+                    else:
+                        swa_accum[k] = v.detach().cpu().clone()
+            swa_count += 1
+
+    if swa_accum is not None and swa_count > 0:
+        swa_sd = {
+            k: (v / float(swa_count) if v.is_floating_point() else v)
+            for k, v in swa_accum.items()
+        }
+        swa_path = ckpt_dir / f"swa_last{swa_count}.pt"
+        swa_state = {
+            "epoch": args.epochs - 1,
+            "global_step": global_step,
+            "has_mamba3_kernel": HAS_MAMBA3_KERNEL,
+            "model": swa_sd,
+            "ema": {"model": swa_sd, "decay": args.ema_decay},
+            "best_val_loss": best_val_loss,
+            "best_val_sdr": best_val_sdr,
+            "best_selection_key": list(best_selection_key),
+            "args": vars(args),
+        }
+        torch.save(swa_state, swa_path)
+        print(f"  [ckpt] saved SWA checkpoint ({swa_count} epochs) -> {swa_path}")
 
     print(f"\nTraining complete. Checkpoints saved in {ckpt_dir}")
 

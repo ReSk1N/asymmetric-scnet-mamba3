@@ -71,6 +71,32 @@ def _fade_edges(audio: np.ndarray, fade_samples: int) -> np.ndarray:
     return out
 
 
+def _apply_random_eq_tilt(
+    audio: np.ndarray,
+    rng: np.random.Generator,
+    max_db: float = 4.0,
+    sr: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Zero-phase random tonal tilt + mid bell EQ in the FFT domain (`[2, L]`)."""
+    n = audio.shape[-1]
+    if n < 64 or max_db <= 0.0:
+        return audio
+    tilt_db = float(rng.uniform(-max_db, max_db))
+    mid_db = float(rng.uniform(-max_db * 0.6, max_db * 0.6))
+    freqs = np.fft.rfftfreq(n, d=1.0 / float(sr))
+    log_f = np.log2(np.clip(freqs, 80.0, 12000.0))
+    lo, hi = math.log2(80.0), math.log2(12000.0)
+    u = 2.0 * (log_f - lo) / (hi - lo) - 1.0
+    mid_center = float(rng.uniform(-0.5, 0.5))
+    bell = np.exp(-0.5 * ((u - mid_center) / 0.35) ** 2)
+    gain_db = 0.5 * tilt_db * u + mid_db * bell
+    gain = (10.0 ** (gain_db / 20.0)).astype(np.float32)
+    spec = np.fft.rfft(audio, axis=-1)
+    spec *= gain[None, :]
+    out = np.fft.irfft(spec, n=n, axis=-1).astype(np.float32, copy=False)
+    return np.ascontiguousarray(out)
+
+
 def _rms(audio: np.ndarray) -> float:
     if audio.size == 0:
         return 0.0
@@ -119,6 +145,8 @@ class PrepackedSixStemDataset(Dataset):
         full_remix_prob: float = 0.0,
         pitch_speed_prob: float = 0.0,
         max_semitones: float = 2.0,
+        eq_prob: float = 0.0,
+        eq_max_db: float = 4.0,
         weak_stem_prob: float = 0.0,
         weak_stem_weights: Tuple[Tuple[str, float], ...] = (
             ("other", 0.50),
@@ -152,6 +180,8 @@ class PrepackedSixStemDataset(Dataset):
         self.full_remix_prob = float(full_remix_prob) if self.is_train else 0.0
         self.pitch_speed_prob = float(pitch_speed_prob) if self.is_train else 0.0
         self.max_semitones = float(max_semitones)
+        self.eq_prob = float(eq_prob) if self.is_train else 0.0
+        self.eq_max_db = float(eq_max_db)
         self.weak_stem_prob = float(weak_stem_prob) if self.is_train else 0.0
         self.weak_jitter_samples = int(round(max(0.0, float(weak_jitter_seconds)) * self.sample_rate))
         self.reject_silent = bool(reject_silent)
@@ -520,12 +550,14 @@ class PrepackedSixStemDataset(Dataset):
                 else:
                     stems[stem] = np.zeros((2, self.segment_samples), dtype=np.float32)
 
-        # 4. Training-only waveform augmentations (per-stem gain jitter, sign flip, L/R swap)
+        # 4. Training-only waveform augmentations (per-stem EQ tilt, gain jitter, sign flip, L/R swap)
         if self.augment:
             swap_lr = bool(rng.random() < 0.5)
             for stem in STEM_NAMES:
                 arr = stems[stem]
                 if float(np.max(np.abs(arr))) > 0.0:
+                    if self.eq_prob > 0.0 and self.eq_max_db > 0.0 and rng.random() < self.eq_prob:
+                        arr = _apply_random_eq_tilt(arr, rng, max_db=self.eq_max_db, sr=self.sample_rate)
                     gain_db = float(rng.uniform(*self.gain_db_range))
                     sign = -1.0 if rng.random() < 0.5 else 1.0
                     arr = arr * np.float32(sign * (10.0 ** (gain_db / 20.0)))

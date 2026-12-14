@@ -49,7 +49,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.eval_full_tracks import apply_postproc_modes, separate_full_track
+from scripts.eval_full_tracks import apply_postproc_modes, separate_full_track_tta
 from src.constants import SAMPLE_RATE, STEM_NAMES
 from src.model import build_model
 
@@ -350,6 +350,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mode", type=str, default="direct", choices=["direct", "residual_other", "equal_proj"])
     p.add_argument("--chunk-seconds", type=float, default=6.0)
     p.add_argument("--overlap", type=float, default=0.5)
+    p.add_argument("--tta", type=int, default=0, choices=[0, 1, 2, 3, 4], help="Test-time augmentation passes (0/1=off, 2=+LR swap, 3=+polarity, 4=+0.25s shift).")
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--no-ema", action="store_true")
     p.add_argument("--max-tracks", type=int, default=None)
@@ -468,7 +469,7 @@ def main() -> None:
             target_stems = torch.stack([refs_by_name[s] for s in STEM_NAMES], dim=0)  # [6, 2, L]
             mixture = target_stems.sum(dim=0)
 
-            pred_stems = separate_full_track(
+            pred_stems = separate_full_track_tta(
                 model=model,
                 mixture=mixture,
                 chunk_samples=chunk_samples,
@@ -477,6 +478,8 @@ def main() -> None:
                 device=device,
                 use_amp=use_amp,
                 amp_dtype=amp_dtype,
+                tta=args.tta,
+                sample_rate=sr,
             )
             out_stems = apply_postproc_modes(pred_stems, mixture)[args.mode]
             est_by_name = {s: out_stems[k] for k, s in enumerate(STEM_NAMES)}
