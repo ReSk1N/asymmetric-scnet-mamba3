@@ -332,6 +332,8 @@ def _pack_from_zip(
                 if rec is None:
                     continue
                 resumed = rec.pop("resumed", False)
+                if artist_map.get(rec["track_id"]):
+                    rec["artist"] = artist_map[rec["track_id"]]
                 manifest_tracks.append(rec)
                 if done_count % 10 == 0 or done_count == total or done_count == 1:
                     elapsed = time.perf_counter() - t0
