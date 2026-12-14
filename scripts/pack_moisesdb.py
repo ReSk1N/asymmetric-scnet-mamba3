@@ -270,6 +270,8 @@ def _pack_from_zip(
     seed: int,
     max_tracks: Optional[int],
     workers: int,
+    split_override: Optional[Dict[str, str]] = None,
+    artist_override: Optional[Dict[str, str]] = None,
 ) -> List[Dict]:
     manifest_tracks: List[Dict] = []
     t0 = time.perf_counter()
@@ -277,11 +279,20 @@ def _pack_from_zip(
     with zipfile.ZipFile(zip_path, "r") as zf:
         track_map, artist_map = _discover_zip_tracks(zf)
 
+    if artist_override:
+        for tid, art in artist_override.items():
+            if art and not artist_map.get(tid):
+                artist_map[tid] = art
+
     track_ids = list(track_map.keys())
     if max_tracks is not None:
         track_ids = track_ids[:max_tracks]
 
-    split_map = assign_splits(track_ids, val_ratio, test_ratio, seed, artist_map=artist_map)
+    if split_override:
+        fallback = assign_splits(track_ids, val_ratio, test_ratio, seed, artist_map=artist_map)
+        split_map = {tid: split_override.get(tid, fallback[tid]) for tid in track_ids}
+    else:
+        split_map = assign_splits(track_ids, val_ratio, test_ratio, seed, artist_map=artist_map)
     total = len(track_ids)
     n_workers = max(1, int(workers))
     print(
@@ -302,6 +313,8 @@ def _pack_from_zip(
             if rec is None:
                 continue
             resumed = rec.pop("resumed", False)
+            if artist_map.get(rec["track_id"]):
+                rec["artist"] = artist_map[rec["track_id"]]
             manifest_tracks.append(rec)
             if done_count % 10 == 0 or done_count == total or done_count == 1:
                 elapsed = time.perf_counter() - t0
@@ -407,6 +420,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--max-tracks", type=int, default=None, help="Optional cap for quick subset packing.")
     p.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1), help="Parallel worker processes for --zip-path.")
+    p.add_argument("--split-from-manifest", type=str, default=None, help="Preserve exact train/val/test splits & artist metadata from an existing manifest.json.")
     p.add_argument("--tar-out", type=str, default=None, help="Optional .tar archive path (e.g. on Google Drive).")
     return p.parse_args()
 
@@ -415,6 +429,18 @@ def main() -> None:
     args = parse_args()
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    split_override: Optional[Dict[str, str]] = None
+    artist_override: Optional[Dict[str, str]] = None
+    if args.split_from_manifest:
+        ref_manifest = json.loads(Path(args.split_from_manifest).read_text(encoding="utf-8"))
+        split_override = {str(t["track_id"]): str(t["split"]) for t in ref_manifest.get("tracks", [])}
+        artist_override = {
+            str(t["track_id"]): str(t["artist"])
+            for t in ref_manifest.get("tracks", [])
+            if t.get("artist")
+        }
+        print(f"Loaded split assignments for {len(split_override)} tracks from {args.split_from_manifest}")
 
     if args.zip_path:
         manifest_tracks = _pack_from_zip(
@@ -428,6 +454,8 @@ def main() -> None:
             seed=args.seed,
             max_tracks=args.max_tracks,
             workers=args.workers,
+            split_override=split_override,
+            artist_override=artist_override,
         )
     else:
         manifest_tracks = _pack_from_dir(
@@ -440,13 +468,13 @@ def main() -> None:
             test_ratio=args.test_ratio,
             seed=args.seed,
             max_tracks=args.max_tracks,
-            workers=args.workers,
         )
 
     manifest = {
         "sample_rate": int(args.sample_rate),
         "format": args.format,
         "stems": list(STEM_NAMES),
+        "stem_mapping": dict(DIRECT_STEM_MAP),
         "tracks": manifest_tracks,
     }
     manifest_path = out_dir / "manifest.json"

@@ -19,6 +19,7 @@ AUGMENTABLE_STEMS: Tuple[str, ...] = ("guitar", "piano")
 DIRECT_STEM_MAP = {
     "vocals": "vocals",
     "drums": "drums",
+    "percussion": "drums",
     "bass": "bass",
     "guitar": "guitar",
     "piano": "piano",
